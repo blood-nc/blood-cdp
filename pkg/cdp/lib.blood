@@ -151,9 +151,10 @@ priv fn parse_port_file(text: str) -> Option<(u16, str)> {
     .Some((port.to_u16(), path.clone()))
 }
 
+/// Whether `path` is a file, through symbolic links (`/usr/bin/google-chrome` is one on Debian).
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     try {
-        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        let st: std.sys.Stat = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?
         st.kind is std.sys.FileKind.File
     } catch {
         std.sys.IoError { .. } => false,

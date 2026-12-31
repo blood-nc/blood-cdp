@@ -7,6 +7,7 @@
   `BROWSER_MCP_NO_SANDBOX=1`) turns it off; 0.1.0 always passed `--no-sandbox`.
 - macOS works: without `xvfb-run` a window opens on the current desktop.
 - `browsermcp` answers 403 when `Host` or `Origin` is not loopback.
+- `find_chrome` follows symbolic links, so the `google-chrome` of the Debian package is found.
 - `launch` says when the browser exited early instead of reporting a timeout.
 - `BrowserState.new` takes a `Config`.
 
