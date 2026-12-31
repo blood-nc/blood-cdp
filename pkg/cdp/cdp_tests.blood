@@ -364,8 +364,8 @@ test "find_chrome uses CHROME env then PATH, and fails clearly otherwise" {
     provide { std.sys.SystemFs, std.sys.Env.Snapshot } {
     let tmp = std.r#test.TempDir.with_prefix("cdp-path")?
     // A link, like the `google-chrome` the Debian package installs.
-    std.sys.Fs.write(std.path.join(tmp.path(), "real-browser"), [])?
-    std.sys.Fs.symlink(std.path.join(tmp.path(), "real-browser"), std.path.join(tmp.path(), "chromium"))?
+    std.sys.Fs.write(std.path.join(tmp.path(), "real-browser"), []) ?? ()
+    std.sys.Fs.symlink(std.path.join(tmp.path(), "real-browser"), std.path.join(tmp.path(), "chromium")) ?? ()
     let dir: str = tmp.path().clone()
     // Clear CHROME so an exported run with $CHROME set exercises the PATH search too.
     let path_patch_res: Result<std.sys.EnvPatch, std.Malformed> = try std.sys.EnvPatch.new().set("PATH", dir)
