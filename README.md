@@ -19,8 +19,11 @@ and the examples need a Chromium-family browser. A window opens on a virtual dis
 ## Install
 
 ```sh
-blood pkg add github:blood-nc/blood-cdp@v0.2.0 --path=pkg/cdp
+blood pkg add github:blood-nc/blood-cdp@v0.2.1 --path=pkg/cdp
 ```
+
+`blood pkg add` prints the access the package needs (processes, files, network) and
+edits nothing; add the printed lines to your manifest and run `blood pkg lock`.
 
 A community package; not affiliated with the Blood project.
 

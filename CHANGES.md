@@ -1,5 +1,9 @@
 # Changes
 
+## 0.2.1
+
+- `cdp` asks for no access to the console and the terminal.
+
 ## 0.2.0
 
 - Blood 0.0.29.

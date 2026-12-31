@@ -3,7 +3,7 @@
 namespace browsermcp
 
 pub const DEFAULT_PORT: u16 = 8791u16
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.2.1"
 
 /// How the server reaches the browser and which port it listens on.
 pub struct Config {
