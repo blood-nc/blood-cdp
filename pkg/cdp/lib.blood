@@ -493,7 +493,7 @@ pub fn launch(options: Options) -> Browser
         child.abort()
         release_owned_dir(move lock, dir, own_dir)
         if exited {
-            fail Error.Launch { message: "$chrome exited before opening its DevTools port (as root it needs Options.no_sandbox)" }
+            fail Error.Launch { message: "$chrome exited before opening its DevTools port (as root, or where AppArmor blocks its sandbox, it needs Options.no_sandbox)" }
         }
         fail Error.Launch { message: "no DevToolsActivePort in $dir within ${LAUNCH_TIMEOUT_MS} ms" }
     }

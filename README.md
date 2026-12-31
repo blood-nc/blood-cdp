@@ -52,8 +52,10 @@ browser outside `browsermcp_tests.blood`.
 
 ## Security
 
-- Chromium keeps its sandbox by default. As root (most containers) Chrome refuses to start with
-  it: set `Options.no_sandbox` or `BROWSER_MCP_NO_SANDBOX=1`, and only for pages you trust.
+- Chromium keeps its sandbox by default. Chrome refuses to start with it as root (most
+  containers), and Ubuntu 23.10+ blocks it for browsers without an AppArmor profile (Google's
+  own package has one). There set `Options.no_sandbox` or `BROWSER_MCP_NO_SANDBOX=1`, and only
+  for pages you trust.
 - `browsermcp` listens on 127.0.0.1 and answers 403 when `Host` or `Origin` is not loopback, so
   a web page cannot drive it. It has no authentication: any local process can.
 - The tools can open any URL, `file://` included, and run any JavaScript.
