@@ -829,7 +829,8 @@ test "normal close leaves no browser process and no profile dir" {
             let exit: std.sys.Exit = child.wait() ?? std.sys.Exit.Unknown
             assert exit is .Code { code: 0u8 }
             let .Some((dir, _)) = read_state(state) else { assert false; return }
-            assert procs_with(dir).len() == 0u64
+            // SIGKILL returns before the processes are gone.
+            assert wait_gone(dir, 5_000u64)
             let gone: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
             assert gone
             state_cleanup_reset(state)
