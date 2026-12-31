@@ -8,9 +8,12 @@ priv const SITE_HANG: u32 = 3u32
 priv const SITE_HANGER: u32 = 4u32
 
 /// Test browser: `$CHROME`, or the first Chromium on `PATH` (via `find_chrome`). A test that
-/// needs a browser skips itself with a message when none is found.
+/// needs a browser skips itself with a message when none is found. Windowed where `xvfb-run`
+/// provides a display, headless elsewhere. `CDP_TEST_NO_SANDBOX=1` is for running as root.
 priv fn test_options() -> Options needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
     let opts: Options = Options.default()
+    opts.headless = !file_exists("/usr/bin/xvfb-run")
+    opts.no_sandbox = std.sys.Env.var_non_empty("CDP_TEST_NO_SANDBOX").is_some()
     match (try find_chrome(opts)) {
         .Ok(path) => opts.chrome = path,
         .Err(e) => {
@@ -253,7 +256,7 @@ priv fn with_site(which: u64) -> bool needs { std.sys.Stdio, std.sys.Env, std.sy
 
 test "events queue per session, wait_event, raw call, and network body" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Host } {
+        provide { tls.Disabled, http.Client.Host } {
             let ok: bool = with_site(1u64)
             assert ok
         }
@@ -262,7 +265,7 @@ test "events queue per session, wait_event, raw call, and network body" {
 
 test "click changes the page, typing fills an input, keys press" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Host } {
+        provide { tls.Disabled, http.Client.Host } {
             let ok: bool = with_site(2u64)
             assert ok
         }
@@ -271,7 +274,7 @@ test "click changes the page, typing fills an input, keys press" {
 
 test "a page that never finishes loading times out" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        provide { http.Client.Host } {
+        provide { tls.Disabled, http.Client.Host } {
             let ok: bool = with_site(3u64)
             assert ok
         }
@@ -304,7 +307,7 @@ priv fn kill_body() -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.
 }
 
 test "killing the browser yields Error.Closed promptly and leaves no profile dir" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let (dir, closed) = kill_body() ?? ("", false)
         assert closed
         let gone: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
@@ -326,7 +329,7 @@ priv fn options_body(opts: Options) -> bool needs { std.sys.Env, std.sys.Fs, std
 }
 
 test "options: user_data_dir kept, window_size, locale, enable_runtime false" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cdp-profile")?
         let opts: Options = test_options()
         opts.headless = true
@@ -399,7 +402,7 @@ test "find_chrome uses CHROME env then PATH, and fails clearly otherwise" {
 }
 
 test "event queue is bounded and counts dropped events" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let b: Browser = launch(test_options())?
         defer close(move b)
         let p: Page = new_page(mut b)?
@@ -438,20 +441,21 @@ priv fn sync_file(src: str, dst: str) needs { std.sys.Fs } {
     }
 }
 
-/// Writes the scratch workspace manifest from the real `workspace.blood`, adding the grants
-/// `http`'s transitive `tls`/`tls.io` deps need when the scratch holds only `cdp` (the real
-/// workspace approves them through a member's direct `Dep` on `tls`, which the scratch lacks).
+/// Writes the scratch workspace manifest (the scratch holds only `cdp`): the toolchain line
+/// from the real `workspace.blood` and only the grants `cdp`'s dependency tree needs (`http`
+/// -> `schedule`, `tls`, `tls.io`); root grants of other workspace members do not apply here.
 priv fn write_scratch_workspace(src: str, dst: str) needs { std.sys.Fs } {
     let text: str = try { std.sys.Fs.read_text(src)? } catch {
         std.sys.IoError { .. } => return,
         std.Malformed { .. } => return,
     }
-    let anchor: str = "Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }"
-    let want: str = if text.contains(anchor.clone()) && !text.contains("\"tls.io\"") {
-        text.replace(anchor.clone(), "${anchor}\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }")
-    } else {
-        text.clone()
+    let toolchain: str = "    toolchain: \"0.0.26\""
+    for line in text.lines() {
+        if line.trim().starts_with("toolchain:") {
+            toolchain = line.clone()
+        }
     }
+    let want: str = "/// Scratch workspace for the cdp orphan-helper test.\nWorkspace {\n    members: [\"pkg/*\", \"apps/*\"]\n$toolchain\n    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] },\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] },\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n"
     let same: bool = try {
         std.sys.Fs.read_text(dst)? == want
     } catch {
@@ -598,9 +602,39 @@ priv fn wait_state(state: str, ms: u64) -> Option<(str, u32)> needs { std.sys.Fs
     read_state(state)
 }
 
-/// Live process ids whose `/proc/<pid>/cmdline` contains `needle`.
-priv fn procs_with(needle: str) -> Vec<u32> needs { std.sys.Fs } {
+/// The same answer from `ps`, for systems without `/proc` (macOS).
+priv fn ps_with(needle: str) -> Vec<u32> needs { std.sys.Process, std.test.Asserts } {
+    let cmd: std.sys.Command = std.sys.command("/bin/ps")
+    std.sys.arg(mut cmd, "-axww")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "pid=,command=")
+    let text: str = try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            assert false
+            ""
+        },
+    }
     let out: Vec<u32> = Vec.new<u32>()
+    for line in text.lines() {
+        if !line.contains(needle) {
+            continue
+        }
+        let t: str = line.trim()
+        let end: u64 = t.find(" ") ?? t.len()
+        let pid: u64 = try { std.num.parse_u64(t[..end])? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue,
+        }
+        out.push(pid.to_u32())
+    }
+    out
+}
+
+/// Live process ids whose command line contains `needle`.
+priv fn procs_with(needle: str) -> Vec<u32> needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    let out: Vec<u32> = Vec.new<u32>()
+    if !file_exists("/proc/self/cmdline") {
+        return ps_with(needle)
+    }
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc")? } catch {
         std.sys.IoError { .. } => return out,
     }
@@ -623,7 +657,7 @@ priv fn procs_with(needle: str) -> Vec<u32> needs { std.sys.Fs } {
 }
 
 /// Waits until no live process's command line contains `needle`, at most `ms` milliseconds.
-priv fn wait_gone(needle: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn wait_gone(needle: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
     let deadline: u64 = std.sys.Clock.now() + ms * 1_000_000u64
     loop {
         if procs_with(needle).len() == 0u64 {
@@ -658,7 +692,7 @@ priv fn bytes_find(hay: [u8], needle: [u8]) -> Option<u64> {
 
 /// `XAUTHORITY` of the browser started with profile `dir` (set by `xvfb-run` on the Chrome
 /// process): the path of the temporary X authority file whose owner Xvfb is.
-priv fn browser_xauthority(dir: str) -> Option<str> needs { std.sys.Fs } {
+priv fn browser_xauthority(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.test.Asserts } {
     let key: [u8; 11] = b"XAUTHORITY="
     for pid in procs_with(dir) {
         let env: Vec<u8> = try { std.sys.Fs.read("/proc/${pid}/environ")? } catch {
@@ -704,7 +738,7 @@ priv fn start_wait_kill(helper: str, chrome: str, mode: str, state: str) -> Opti
 }
 
 test "SIGKILL of the launcher leaves no headless Chrome behind, and the next launch removes its profile" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let helper: str = std.path.join(tmp.path(), "orphan-helper")
@@ -727,7 +761,11 @@ test "SIGKILL of the launcher leaves no headless Chrome behind, and the next lau
 }
 
 test "SIGKILL of the launcher leaves no windowed Chrome or Xvfb behind" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
+        if !file_exists("/usr/bin/xvfb-run") {
+            std.test.skip("needs /usr/bin/xvfb-run")
+            return
+        }
         let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let helper: str = std.path.join(tmp.path(), "orphan-helper")
@@ -768,15 +806,18 @@ test "SIGKILL of the launcher leaves no windowed Chrome or Xvfb behind" {
 }
 
 test "normal close leaves no browser process and no profile dir" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let helper: str = std.path.join(tmp.path(), "orphan-helper")
         let state: str = std.path.join(tmp.path(), "state")
         assert build_helper(helper)
         let chrome: str = test_chrome()
-        for mode in ["headless", "windowed"] {
-            let child: std.sys.IoChild = match start_helper(helper, chrome, "close", state) {
+        for mode in ["close", "close-windowed"] {
+            if mode == "close-windowed" && !file_exists("/usr/bin/xvfb-run") {
+                continue
+            }
+            let child: std.sys.IoChild = match start_helper(helper, chrome, mode, state) {
                 .Some(c) => c,
                 .None => {
                     assert false
@@ -789,7 +830,6 @@ test "normal close leaves no browser process and no profile dir" {
             assert procs_with(dir).len() == 0u64
             let gone: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
             assert gone
-            let _ = mode
             state_cleanup_reset(state)
         }
     }
@@ -801,7 +841,7 @@ priv fn state_cleanup_reset(state: str) needs { std.sys.Fs } {
 }
 
 test "a failed assertion leaves no browser behind" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let helper: str = std.path.join(tmp.path(), "orphan-helper")
@@ -829,7 +869,7 @@ test "a failed assertion leaves no browser behind" {
 }
 
 test "launch removes profile dirs of dead runs only" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         // A dead pid for the fake directories' names: a helper that ran `close` and exited.
         let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)

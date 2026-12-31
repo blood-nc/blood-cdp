@@ -5,15 +5,26 @@ pure Blood, and a small Model Context Protocol (MCP) server on top of it.
 
 | Package | What |
 |---|---|
-| `pkg/cdp` | Launches Chromium (windowed under `xvfb-run` or headless), connects to the browser-level DevTools WebSocket, drives pages through flattened target sessions: navigation, evaluation, title/url/content, screenshots, input (click, type, keys), events, network capture |
+| `pkg/cdp` | Launches Chromium (windowed or headless), connects to the browser-level DevTools WebSocket, drives pages through flattened target sessions: navigation, evaluation, title/url/content, screenshots, input (click, type, keys), events, network capture |
 | `pkg/browsermcp` | Stateless Streamable-HTTP MCP server (`POST /mcp`, `GET /health`) exposing `navigate`, `evaluate`, `screenshot`, `get_text`, `get_html`, `click`, `type_text`, `viewport` over one Chromium page |
 
-Dependencies: `http`, `mcp`, `jsonrpc` (Blood's own packages, fetched at `v0.0.26`).
+Dependencies: `http`, `tls`, `mcp`, `jsonrpc` (Blood's own packages, fetched at `v0.0.29`).
 
-## Requirement: Blood 0.0.26 (pre-alpha)
+## Requirement: Blood 0.0.29 (pre-alpha)
 
-Tested with `blood 0.0.26`. Chromium (Linux) is needed to run the browser tests and the
-examples; `xvfb-run` is needed for windowed mode.
+Tested with `blood 0.0.29` on Linux x86-64 and macOS arm64 with Google Chrome. The browser tests
+and the examples need a Chromium-family browser. A window opens on a virtual display when
+`/usr/bin/xvfb-run` exists and on the current desktop otherwise.
+
+## Install
+
+```sh
+blood pkg add github:blood-nc/blood-cdp@v0.2.0 --path=pkg/cdp
+```
+
+A community package; not affiliated with the Blood project.
+
+Use `--path=pkg/browsermcp` for the MCP server.
 
 ## Example
 
@@ -26,7 +37,8 @@ CHROME=/path/to/chrome ./shot            # or ./shot <url>
 ```
 
 `examples/browsermcp/serve.blood` serves the MCP tools on `127.0.0.1:8791` (or the first
-argument); `BROWSER_MCP_PORT` sets it, `BROWSER_MCP_HEADLESS=1` runs Chromium headless:
+argument); `BROWSER_MCP_PORT` sets it, `BROWSER_MCP_HEADLESS=1` runs Chromium headless,
+`BROWSER_MCP_NO_SANDBOX=1` without its sandbox:
 
 ```sh
 cd examples/browsermcp
@@ -38,6 +50,14 @@ curl -s http://127.0.0.1:8791/health
 Examples are compiled in the test run; the MCP example is not started by the tests against a
 browser outside `browsermcp_tests.blood`.
 
+## Security
+
+- Chromium keeps its sandbox by default. As root (most containers) Chrome refuses to start with
+  it: set `Options.no_sandbox` or `BROWSER_MCP_NO_SANDBOX=1`, and only for pages you trust.
+- `browsermcp` listens on 127.0.0.1 and answers 403 when `Host` or `Origin` is not loopback, so
+  a web page cannot drive it. It has no authentication: any local process can.
+- The tools can open any URL, `file://` included, and run any JavaScript.
+
 ## What it is NOT
 
 - One browser, one page per `cdp.Browser`; commands are synchronous (one request in flight,
@@ -47,9 +67,7 @@ browser outside `browsermcp_tests.blood`.
 - `browsermcp`: one logical MCP session for the server lifetime, no per-client session id, no
   authentication (binds loopback only), no SSE streaming, no resources/prompts; screenshots
   are written to a file and only the path is returned.
-- Chromium support in `cdp` is Linux-specific (windowed mode uses `xvfb-run`); other platforms
-  and browsers are untested.
-- Not verified: macOS/Windows launches, non-Chromium Chromium forks, IPv6 DevTools endpoints.
+- Not verified: Windows, Chromium forks, IPv6 DevTools endpoints.
 
 ## How it was checked
 
@@ -60,17 +78,17 @@ browser outside `browsermcp_tests.blood`.
   browser, options (`user_data_dir`, `window_size`, `locale`, `enable_runtime`), bounded event
   queue, `find_chrome` order, and orphan prevention after SIGKILL of the launcher (no Chrome
   or Xvfb process, stale profile cleanup).
-- `pkg/browsermcp/browsermcp_tests.blood`: 5 tests; 2 run without a browser (initialize,
-  tools/list, argument errors, truncation) and the live one runs the full HTTP server against
+- `pkg/browsermcp/browsermcp_tests.blood`: 4 tests; 3 run without a browser (initialize,
+  tools/list, argument errors, truncation, loopback checks) and the live one runs the full HTTP server against
   the bundled `site/` pages with real Chromium.
 - Tests need `CHROME` or a Chromium binary on `PATH`; without one they skip themselves with
   a message (`skipped=` in the test output).
 
 ## Known differences
 
-- CDP is a large protocol; this client covers the commands listed in `pkg/cdp/README.md` and
-  passes everything else through `cdp.call`.
-- `browsermcp`'s tool texts are its own (see the tools table in `pkg/browsermcp/README.md`);
+- CDP is a large protocol; this client covers the `pub fn`s of `pkg/cdp/lib.blood` and passes
+  everything else through `cdp.call`.
+- `browsermcp`'s tool texts are its own (listed by `tools/list`);
   it does not claim compatibility with any other browser MCP server.
 
 ## Layout

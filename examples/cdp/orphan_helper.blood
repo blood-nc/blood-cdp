@@ -1,6 +1,6 @@
 /// Helper for the orphan tests (`cdp_tests.blood`): launches Chromium with a profile directory
 /// of its own, records `<profile dir>` and `<browser pid>` in a state file, and then stays
-/// alive (`headless`, `windowed`), closes cleanly (`close`), or traps on a failed assertion
+/// alive (`headless`, `windowed`), closes cleanly (`close`, `close-windowed`), or traps on a failed assertion
 /// (`assert`) so the test can see what the browser does when its launcher is gone.
 namespace cdp_orphan_helper
 
@@ -18,7 +18,8 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.HostLoo
     let state: str = args[2].clone()
     let opts: cdp.Options = cdp.Options.default()
     opts.chrome = args[0].clone()
-    opts.headless = mode != "windowed"
+    opts.headless = mode != "windowed" && mode != "close-windowed"
+    opts.no_sandbox = std.sys.Env.var_non_empty("CDP_TEST_NO_SANDBOX").is_some()
     let b: cdp.Browser = try { cdp.launch(opts)? } catch {
         e => {
             std.sys.Stdio.eprintln("launch failed: $e")
@@ -29,7 +30,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.HostLoo
     let browser_pid: u32 = cdp.pid(b)
     let text: str = "$dir\n$browser_pid\n"
     std.sys.Fs.write(state, std.bytes.of_str(text)) ?? ()
-    if mode == "close" {
+    if mode == "close" || mode == "close-windowed" {
         cdp.close(move b)
         return 0
     }

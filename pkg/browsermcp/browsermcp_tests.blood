@@ -48,7 +48,7 @@ priv fn is_error_result(response: str) -> bool {
 }
 
 test "initialize, tools/list and argument errors work without launching a browser" {
-    provide { http.Client.Host } {
+    provide { tls.Disabled, http.Client.Host } {
         let st = ServerState.new(Config {})?
         defer st.close()
         let init = rpc("1", "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}")
@@ -158,6 +158,29 @@ priv fn post_mcp(port: u16, body: str) -> (u16, str, str) needs { http.Client } 
     (status, ct, text)
 }
 
+test "only loopback Host and Origin values are accepted" {
+    assert is_local(.None, .None)
+    assert is_local(.Some("127.0.0.1:8791"), .None)
+    assert is_local(.Some("LOCALHOST:8791"), .Some("http://localhost:3000"))
+    assert is_local(.Some("[::1]:8791"), .Some("https://[::1]"))
+    assert !is_local(.Some("evil.example:8791"), .None)
+    assert !is_local(.Some("127.0.0.1.evil.example"), .None)
+    assert !is_local(.Some("127.0.0.1:8791"), .Some("https://evil.example"))
+    assert !is_local(.Some("127.0.0.1:8791"), .Some("http://localhost.evil.example"))
+    assert !is_local(.Some("127.0.0.1:8791"), .Some("null"))
+}
+
+/// Status of a tool-list POST sent with the given `Origin`.
+priv fn status_with_origin(port: u16, origin: str) -> u16 needs { http.Client } fails { http.ClientError } {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let req: http.ClientRequest = http.ClientRequest.post("http://127.0.0.1:${port}/mcp").with_json_body(body)
+    let made: Result<http.ClientRequest, http.InvalidHeader> = try req.with_header("Origin", origin)
+    match made {
+        .Ok(r) => http.Client.execute(r)?.status,
+        .Err(_) => 0u16,
+    }
+}
+
 priv fn rpc_call(port: u16, body: str) -> str needs { http.Client } fails { http.ClientError } {
     let (status, ct, text) = post_mcp(port, body)?
     assert status == 200u16
@@ -202,7 +225,7 @@ test "HTTP server serves MCP tools against the local site with real Chromium" {
         std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live,
         std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        http.DnsLookup,
+        http.DnsLookup, tls.Disabled,
         http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
     } {
         run_live_test()?
@@ -270,7 +293,9 @@ priv fn serve_mcp_thread(shared: std.sync.Shared<std.sync.Mutex<ServerState>>, s
 priv fn run_live_test() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, http.Client, http.HostLookup } fails { std.sys.IoError, mcp.Error } {
     let tmp = std.r#test.TempDir.with_prefix("browsermcp")?
     defer tmp.close() ?? ()
-    let cfg = Config { port: 0u16, headless: false, tmp_dir: tmp.path().clone() }
+    let has_xvfb: bool = try { std.sys.Fs.stat("/usr/bin/xvfb-run")?; true } catch { std.sys.IoError { .. } => false }
+    let no_sandbox: bool = std.sys.Env.var_non_empty("CDP_TEST_NO_SANDBOX").is_some()
+    let cfg = Config { port: 0u16, headless: !has_xvfb, no_sandbox, tmp_dir: tmp.path().clone() }
     let server = Server.new(cfg)?
     let shared = std.sync.Shared.share<std.sync.Mutex<ServerState>>(server.state)
     let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -329,6 +354,9 @@ priv fn live_checks(site_port: u16, mcp_port: u16, tmp_path: str) -> bool needs 
     assert init_resp.contains("\"protocolVersion\"")
     let (s_note, _ct, _t) = post_mcp(mcp_port, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
     assert s_note == 202u16
+
+    assert status_with_origin(mcp_port, "https://evil.example")? == 403u16
+    assert status_with_origin(mcp_port, "http://localhost:3000")? == 200u16
 
     let listed = rpc_call(mcp_port, rpc("2", "tools/list", "{}"))?
     assert listed.contains("\"navigate\"")

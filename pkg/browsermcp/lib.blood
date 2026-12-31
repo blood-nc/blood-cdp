@@ -3,14 +3,16 @@
 namespace browsermcp
 
 pub const DEFAULT_PORT: u16 = 8791u16
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// How the server reaches the browser and which port it listens on.
 pub struct Config {
     /// TCP port on 127.0.0.1.
     pub port: u16 = DEFAULT_PORT
-    /// Run Chromium with `--headless=new` instead of a window under `xvfb-run -a`.
+    /// Run Chromium with `--headless=new` instead of a window (see `cdp.Options.headless`).
     pub headless: bool = false
+    /// Run Chromium without its sandbox (see `cdp.Options.no_sandbox`; needed as root).
+    pub no_sandbox: bool = false
     /// Directory where screenshots are written (empty: `$TMPDIR` or `/tmp`).
     pub tmp_dir: str = ""
 }
@@ -20,7 +22,8 @@ pub struct ServeError {
     pub message: str,
 }
 
-/// Reads `BROWSER_MCP_PORT` and `BROWSER_MCP_HEADLESS=1` from the environment.
+/// Reads `BROWSER_MCP_PORT`, `BROWSER_MCP_HEADLESS=1`, and `BROWSER_MCP_NO_SANDBOX=1` from the
+/// environment.
 pub fn Config.from_env() -> Config needs { std.sys.Env } {
     let port: u16 = match std.sys.Env.var("BROWSER_MCP_PORT") {
         .Some(text) => match (try {
@@ -35,11 +38,14 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } {
         },
         .None => DEFAULT_PORT,
     }
-    let headless: bool = match std.sys.Env.var("BROWSER_MCP_HEADLESS") {
+    Config { port, headless: env_flag("BROWSER_MCP_HEADLESS"), no_sandbox: env_flag("BROWSER_MCP_NO_SANDBOX"), tmp_dir: "" }
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
         .Some(v) => v.trim() == "1" || v.trim() == "true",
         .None => false,
     }
-    Config { port, headless, tmp_dir: "" }
 }
 
 // ── Browser state ───────────────────────────────────────────────────────────────────────────
@@ -55,6 +61,7 @@ pub struct BrowserState {
     priv browser: Option<cdp.Browser>,
     priv page: Option<cdp.Page>,
     priv headless: bool,
+    priv no_sandbox: bool,
     priv tmp_dir: str,
     priv seq: u64,
 }
@@ -65,8 +72,8 @@ struct ToolError {
 }
 
 /// Creates browser state with no browser running yet.
-pub fn BrowserState.new(headless: bool, tmp_dir: str) -> BrowserState {
-    BrowserState { browser: .None, page: .None, headless, tmp_dir: tmp_dir.clone(), seq: 0u64 }
+pub fn BrowserState.new(config: Config) -> BrowserState {
+    BrowserState { browser: .None, page: .None, headless: config.headless, no_sandbox: config.no_sandbox, tmp_dir: config.tmp_dir.clone(), seq: 0u64 }
 }
 
 /// Launches Chromium on first use and opens one page with the default viewport.
@@ -76,6 +83,7 @@ priv fn ensure_page(mut st: BrowserState) -> () needs { std.sys.Env, std.sys.Pro
     }
     let opts: cdp.Options = cdp.Options.default()
     opts.headless = st.headless
+    opts.no_sandbox = st.no_sandbox
     let b: cdp.Browser = cdp.launch(opts)?
     let made: Result<cdp.Page, cdp.Error> = try {
         let p: cdp.Page = cdp.new_page(mut b)?
@@ -350,7 +358,7 @@ pub struct ServerState {
 pub fn ServerState.new(config: Config) -> ServerState fails { mcp.Error } {
     let catalog: mcp.Catalog = build_catalog()?
     let session: mcp.Session = mcp.Session.new(mcp.Session.Config.new("browsermcp", VERSION.clone()), move catalog)?
-    ServerState { browser: BrowserState.new(config.headless, config.tmp_dir), session }
+    ServerState { browser: BrowserState.new(config), session }
 }
 
 /// Consumes the browser, if one was launched.
@@ -433,7 +441,33 @@ pub fn Server.shared(s: Server) -> ServerHandle {
 priv const ROUTE_MCP: u32 = 1u32
 priv const ROUTE_HEALTH: u32 = 2u32
 
-/// The HTTP handler: `POST /mcp` answers JSON-RPC, `GET /health` reports liveness.
+/// Whether `authority` (`host` or `host:port`) names this machine's loopback.
+priv fn is_loopback(authority: str) -> bool {
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if authority == host || authority.starts_with("$host:") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a request may drive the browser. A web page open in the user's own browser can reach
+/// loopback ports: it always sends its `Origin`, and after DNS rebinding a foreign `Host`.
+priv fn is_local(host: Option<str>, origin: Option<str>) -> bool {
+    let host_ok: bool = match host { .Some(h) => is_loopback(h.lower()), .None => true }
+    let origin_ok: bool = match origin {
+        .Some(o) => {
+            let low: str = o.lower()
+            let at: u64 = low.find("://") ?? return false
+            is_loopback(low[at + 3u64..].clone())
+        },
+        .None => true,
+    }
+    host_ok && origin_ok
+}
+
+/// The HTTP handler: `POST /mcp` answers JSON-RPC, `GET /health` reports liveness. Requests whose
+/// `Host` or `Origin` is not loopback get 403.
 pub layer BrowserMCP.Http(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Post, "/mcp", ROUTE_MCP)?
@@ -446,6 +480,9 @@ pub layer BrowserMCP.Http(state: std.sync.Shared<std.sync.Mutex<ServerState>>): 
         }
         match req.route_id {
             ROUTE_MCP => {
+                if !is_local(req.header("host"), req.header("origin")) {
+                    return http.Response.status(403u16)
+                }
                 let replies: Vec<Vec<u8>> = std.sync.Shared.with_mutex(state, |mut st: ServerState| -> Vec<Vec<u8>> {
                     st.handle(req.body_bytes())
                 })

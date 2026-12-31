@@ -1,7 +1,8 @@
 /// Runs the browser MCP server on `127.0.0.1:<port>` until Ctrl-C.
 ///
 /// The port comes from the first argument, else `BROWSER_MCP_PORT`, else 8791.
-/// `BROWSER_MCP_HEADLESS=1` runs Chromium with `--headless=new` instead of under `xvfb-run`.
+/// `BROWSER_MCP_HEADLESS=1` runs Chromium with `--headless=new` instead of in a window;
+/// `BROWSER_MCP_NO_SANDBOX=1` turns Chromium's sandbox off (needed as root).
 namespace browsermcp_example
 
 pub fn main() -> u8 {

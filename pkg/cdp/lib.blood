@@ -7,8 +7,12 @@ pub struct Options {
     /// Explicit Chrome binary. Empty means: `$CHROME`, then the first of `chromium`,
     /// `chromium-browser`, `google-chrome`, `google-chrome-stable`, `chrome` on `PATH`.
     pub chrome: str = ""
-    /// Run with `--headless=new` instead of a window under `xvfb-run -a`.
+    /// Run with `--headless=new` instead of a window. A window goes to a virtual display when
+    /// `/usr/bin/xvfb-run` exists and to the current desktop otherwise.
     pub headless: bool = false
+    /// Pass `--no-sandbox`. Chrome refuses to start as root without it, so containers often need
+    /// it; it removes the barrier between a hostile page and this machine, so leave it off elsewhere.
+    pub no_sandbox: bool = false
     /// Extra command-line flags passed to Chromium before the initial `about:blank`.
     pub extra_args: Vec<str> = []
     /// Profile directory to use. Empty creates a temporary directory under `/tmp` that `close`
@@ -25,7 +29,7 @@ pub struct Options {
     pub enable_runtime: bool = true
 }
 
-/// Defaults: discover Chrome (`$CHROME`, then `PATH`), windowed under `xvfb-run -a`, no extra flags.
+/// Defaults: discover Chrome (`$CHROME`, then `PATH`), windowed, sandboxed, no extra flags.
 pub fn Options.default() -> Options {
     Options {}
 }
@@ -382,7 +386,7 @@ priv fn own_dir_next() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock
 }
 
 /// Starts Chromium, waits for `<user-data-dir>/DevToolsActivePort`, and connects the browser
-/// WebSocket. Windowed mode runs the browser under `xvfb-run -a`. The browser dies with the
+/// WebSocket. Windowed mode uses `xvfb-run -a` when it is installed. The browser dies with the
 /// thread that called `launch`, and profile directories this package left behind are removed.
 pub fn launch(options: Options) -> Browser
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
@@ -415,7 +419,7 @@ pub fn launch(options: Options) -> Browser
     } else {
         Option.None
     }
-    let cmd: std.sys.Command = if options.headless {
+    let cmd: std.sys.Command = if options.headless || !file_exists("/usr/bin/xvfb-run") {
         std.sys.command(chrome)
     } else {
         let c: std.sys.Command = std.sys.command("/usr/bin/xvfb-run")
@@ -426,7 +430,9 @@ pub fn launch(options: Options) -> Browser
     if options.headless {
         std.sys.arg(mut cmd, "--headless=new")
     }
-    std.sys.arg(mut cmd, "--no-sandbox")
+    if options.no_sandbox {
+        std.sys.arg(mut cmd, "--no-sandbox")
+    }
     std.sys.arg(mut cmd, "--disable-gpu")
     std.sys.arg(mut cmd, "--remote-debugging-port=0")
     std.sys.arg(mut cmd, "--user-data-dir=$dir")
@@ -461,6 +467,7 @@ pub fn launch(options: Options) -> Browser
     let port_file: str = std.path.join(dir, "DevToolsActivePort")
     let start: u64 = std.sys.Clock.now()
     let budget_ns: u64 = LAUNCH_TIMEOUT_MS * 1_000_000u64
+    let exited: bool = false
     let found: Option<(u16, str)> = loop {
         let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(port_file)?) } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
@@ -470,7 +477,7 @@ pub fn launch(options: Options) -> Browser
                 break .Some(parsed)
             }
         }
-        let exited: bool = try { child.try_wait()? is .Some(_) } catch {
+        exited = try { child.try_wait()? is .Some(_) } catch {
             std.sys.IoError { .. } => false,
         }
         if exited {
@@ -484,6 +491,9 @@ pub fn launch(options: Options) -> Browser
     let .Some((port, ws_path)) = found else {
         child.abort()
         release_owned_dir(move lock, dir, own_dir)
+        if exited {
+            fail Error.Launch { message: "$chrome exited before opening its DevTools port (as root it needs Options.no_sandbox)" }
+        }
         fail Error.Launch { message: "no DevToolsActivePort in $dir within ${LAUNCH_TIMEOUT_MS} ms" }
     }
     let url: str = "ws://127.0.0.1:${port}${ws_path}"
@@ -497,7 +507,7 @@ pub fn launch(options: Options) -> Browser
         },
     }
     let conn: http.WsConn = try {
-        http.WsConn.connect(url, [], Option.None, cfg)?
+        provide { tls.Disabled } { http.WsConn.connect(url, [], Option.None, cfg)? }
     } catch {
         e => {
             child.abort()
@@ -524,7 +534,7 @@ pub fn launch(options: Options) -> Browser
 /// when this package created it (a caller-provided `Options.user_data_dir` is kept).
 pub fn close(move b: Browser) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
     let Browser { conn, child, dir, own_dir, lock, .. } = move b
-    conn.close(http.WsClose.normal(), 1_000u64)
+    provide { tls.Disabled } { conn.close(http.WsClose.normal(), 1_000u64) }
     child.abort()
     release_owned_dir(move lock, dir, own_dir)
 }
@@ -609,7 +619,7 @@ priv fn read_message(mut b: Browser, deadline: u64, method: str) -> std.json.Val
     fails { Error } {
     loop {
         let next: Option<http.WsEvent> = try {
-            b.conn.next_event(deadline)?
+            provide { tls.Disabled } { b.conn.next_event(deadline)? }
         } catch {
             e => fail map_ws(move e, method),
         }
@@ -673,7 +683,7 @@ priv fn call_session(
     let text: str = ob.finish().encode()
     let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
     try {
-        b.conn.send_text(text, deadline)?
+        provide { tls.Disabled } { b.conn.send_text(text, deadline)? }
     } catch {
         e => fail map_ws(move e, method),
     }
