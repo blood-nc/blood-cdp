@@ -1,0 +1,391 @@
+/// Tests for `browsermcp`: the MCP protocol surface without a browser, and the full HTTP server
+/// driving real Chromium against the bundled static site.
+namespace browsermcp
+
+priv fn rpc(id: str, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}"
+}
+
+priv fn call_tool(id: str, name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}"
+}
+
+/// Extracts the first text content item of a `tools/call` result, or returns `None` when the
+/// response is an error.
+priv fn tool_text(response: str) -> Option<str> {
+    let val = std.json.Value.parse(response) ?? return .None
+    let result = match val.get_view("result") {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if result.get_view("isError") is .Some(v) && v.as_bool() == .Some(true) {
+        return .None
+    }
+    match result.get_view("content") {
+        .Some(content) => match content.at_view(0) {
+            .Some(item) => match item.get_view("text") {
+                .Some(t) => match t.as_str() {
+                    .Some(s) => .Some(s.clone()),
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn is_error_result(response: str) -> bool {
+    let val = std.json.Value.parse(response) ?? return false
+    match val.get_view("result") {
+        .Some(result) => match result.get_view("isError") {
+            .Some(v) => v.as_bool() == .Some(true),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+test "initialize, tools/list and argument errors work without launching a browser" {
+    provide { http.Client.Host } {
+        let st = ServerState.new(Config {})?
+        defer st.close()
+        let init = rpc("1", "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}")
+        let out = st.handle(std.bytes.of_str(init))
+        assert out.len() == 1u64
+        let init_text = std.text.from_utf8_slice(out[0].view_of())?
+        assert init_text.contains("\"serverInfo\"")
+        assert init_text.contains("browsermcp")
+        let note = st.handle(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+        assert note.len() == 0u64
+
+        let listed = st.handle(std.bytes.of_str(rpc("2", "tools/list", "{}")))
+        assert listed.len() == 1u64
+        let list_text = std.text.from_utf8_slice(listed[0].view_of())?
+        for name in ["navigate", "evaluate", "screenshot", "get_text", "get_html", "click", "type_text", "viewport"] {
+            assert list_text.contains("\"name\":\"${name}\"")
+        }
+        assert list_text.contains("\"inputSchema\"")
+
+        // Missing or mistyped arguments and unknown tools report isError without starting Chromium.
+        let missing = st.handle(std.bytes.of_str(call_tool("3", "navigate", "{}")))
+        let missing_text = std.text.from_utf8_slice(missing[0].view_of())?
+        assert is_error_result(missing_text)
+        assert missing_text.contains("missing required argument")
+
+        let wrong = st.handle(std.bytes.of_str(call_tool("4", "viewport", "{\"width\":\"wide\",\"height\":10}")))
+        let wrong_text = std.text.from_utf8_slice(wrong[0].view_of())?
+        assert is_error_result(wrong_text)
+
+        let unknown = st.handle(std.bytes.of_str(call_tool("5", "nope", "{}")))
+        let unknown_text = std.text.from_utf8_slice(unknown[0].view_of())?
+        assert unknown_text.contains("\"error\"")
+    }
+}
+
+test "truncate_chars keeps whole Unicode scalars" {
+    assert truncate_chars("hello", 10u64) == "hello"
+    assert truncate_chars("hello", 3u64) == "hel"
+    assert truncate_chars("привет", 3u64) == "при"
+    assert truncate_chars("", 0u64) == ""
+}
+
+// ── Live server test ────────────────────────────────────────────────────────────────────────
+
+priv const SITE_INDEX: u32 = 1u32
+priv const SITE_PAGE2: u32 = 2u32
+priv const SITE_CSS: u32 = 3u32
+priv const SITE_JS: u32 = 4u32
+priv const SITE_INDEX_HTML: u32 = 5u32
+
+priv const SITE_DIR: str = "pkg/browsermcp/site"
+
+/// Serves the bundled static test site from disk.
+priv layer SiteApp: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", SITE_INDEX)?
+        b.add(http.Method.Get, "/index.html", SITE_INDEX_HTML)?
+        b.add(http.Method.Get, "/page2.html", SITE_PAGE2)?
+        b.add(http.Method.Get, "/style.css", SITE_CSS)?
+        b.add(http.Method.Get, "/app.js", SITE_JS)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id {
+            SITE_INDEX | SITE_INDEX_HTML => serve_file("index.html", "text/html; charset=utf-8"),
+            SITE_PAGE2 => serve_file("page2.html", "text/html; charset=utf-8"),
+            SITE_CSS => serve_file("style.css", "text/css"),
+            SITE_JS => serve_file("app.js", "application/javascript"),
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+priv fn serve_file(name: str, content_type: str) -> http.Response needs { std.sys.Fs } {
+    let path = "$SITE_DIR/$name"
+    match (try {
+        let text: str = std.sys.Fs.read_text(path)?
+        Option.Some(text)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+        std.Malformed { .. } => Option<str>.None,
+    }) {
+        .Some(text) => http.Response.text(200u16, move text).with_content_type(content_type),
+        .None => http.Response.status(404u16),
+    }
+}
+
+priv fn post_mcp(port: u16, body: str) -> (u16, str, str) needs { http.Client } fails { http.ClientError } {
+    let url = "http://127.0.0.1:${port}/mcp"
+    let req = http.ClientRequest.post(url).with_json_body(body)
+    let with_headers: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r1: http.ClientRequest = req.with_header("Content-Type", "application/json")?
+        let r2: http.ClientRequest = r1.with_header("Accept", "application/json, text/event-stream")?
+        r2
+    }
+    let req: http.ClientRequest = match with_headers {
+        .Ok(r) => r,
+        .Err(_) => http.ClientRequest.post(url).with_json_body(body),
+    }
+    let resp = http.Client.execute(req)?
+    let status = resp.status
+    let ct = resp.header("content-type") ?? ""
+    let text = resp.text()?
+    (status, ct, text)
+}
+
+priv fn rpc_call(port: u16, body: str) -> str needs { http.Client } fails { http.ClientError } {
+    let (status, ct, text) = post_mcp(port, body)?
+    assert status == 200u16
+    assert ct.contains("application/json")
+    text
+}
+
+priv fn wait_port(port: u16) needs { http.Client, std.sys.Clock } {
+    let dl = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < dl {
+        let req = http.ClientRequest.get("http://127.0.0.1:${port}/health")
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => if resp.status == 200u16 { return },
+            .Err(_) => (),
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Browser for the live test: `$CHROME`, else the first Chromium on `PATH`. The test skips
+/// itself with a message when none is found.
+priv fn test_chrome() -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    if std.sys.Env.var_non_empty("CHROME") is .Some(p) {
+        return p
+    }
+    let probe: cdp.Options = cdp.Options.default()
+    match (try cdp.find_chrome(probe)) {
+        .Ok(path) => path,
+        .Err(_) => {
+            std.test.skip("needs Chromium: set CHROME or put chromium on PATH")
+            ""
+        },
+    }
+}
+
+test "HTTP server serves MCP tools against the local site with real Chromium" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot } {
+    let patch: Result<std.sys.EnvPatch, std.Malformed> = try std.sys.EnvPatch.new().set("CHROME", test_chrome())
+    let patch: std.sys.EnvPatch = match patch { .Ok(p) => p, .Err(_) => std.sys.EnvPatch.new() }
+    provide { std.sys.Env.Overlay(move patch) } {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live,
+        std.sys.Poll.Live, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)),
+    } {
+        run_live_test()?
+    }
+    }
+    }
+}
+
+priv fn serve_site_thread(stop: std.sync.Shared<std.sync.Atomic<bool>>, port_slot: std.sync.Shared<std.sync.Atomic<u32>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), 0u16), std.sys.ListenOptions { backlog: 32 })) {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    let port: u16 = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return false
+        },
+    }
+    port_slot.with { a => a.store(port.to_u32(), std.sync.Ordering.Release) }
+    let ok: bool = try {
+        provide { SiteApp, http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_on(listener, http.ServeOptions { tick_ms: std.Option<u64>.Some(20u64) }, |_ms: u64| -> http.TickAction {
+                if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) { http.TickAction.Stop } else { http.TickAction.Continue }
+            })?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+    }
+    std.sys.Net.close_quiet(move listener)
+    ok
+}
+
+priv fn serve_mcp_thread(shared: std.sync.Shared<std.sync.Mutex<ServerState>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, port_slot: std.sync.Shared<std.sync.Atomic<u32>>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), 0u16), std.sys.ListenOptions { backlog: 32 })) {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    let port: u16 = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return false
+        },
+    }
+    port_slot.with { a => a.store(port.to_u32(), std.sync.Ordering.Release) }
+    let ok: bool = try {
+        provide { BrowserMCP.Http(shared), http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_on(listener, http.ServeOptions { tick_ms: std.Option<u64>.Some(20u64) }, |_ms: u64| -> http.TickAction {
+                if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) { http.TickAction.Stop } else { http.TickAction.Continue }
+            })?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+    }
+    std.sys.Net.close_quiet(move listener)
+    ok
+}
+
+priv fn run_live_test() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, http.Client, http.HostLookup } fails { std.sys.IoError, mcp.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("browsermcp")?
+    defer tmp.close() ?? ()
+    let cfg = Config { port: 0u16, headless: false, tmp_dir: tmp.path().clone() }
+    let server = Server.new(cfg)?
+    let shared = std.sync.Shared.share<std.sync.Mutex<ServerState>>(server.state)
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let site_port_slot = std.sync.Shared.new_atomic<u32>(0u32)
+    let mcp_port_slot = std.sync.Shared.new_atomic<u32>(0u32)
+    let worked = scope {
+        let t_site = fork { serve_site_thread(stop, site_port_slot) }
+        let t_mcp = fork { serve_mcp_thread(shared, stop, mcp_port_slot) }
+        let site_port: u16 = wait_port_slot(site_port_slot)
+        let mcp_port: u16 = wait_port_slot(mcp_port_slot)
+        wait_port(site_port)
+        wait_port(mcp_port)
+        let worked: bool = try {
+            live_checks(site_port, mcp_port, tmp.path())?
+        } catch {
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
+                std.sys.Stdio.eprintln("live check: http client failed")
+                false
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("live check: io failed")
+                false
+            },
+        }
+        stop.with { a => a.store(true, std.sync.Ordering.Release) }
+        let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_mcp)
+        let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move t_site)
+        worked
+    }
+    server.close()
+    std.sync.Shared.release_mutex_with(move shared, |move st: ServerState| -> () {
+        st.close()
+    })
+    std.sync.Shared.release_atomic<bool>(move stop)
+    std.sync.Shared.release_atomic<u32>(move site_port_slot)
+    std.sync.Shared.release_atomic<u32>(move mcp_port_slot)
+    assert worked
+}
+
+priv fn wait_port_slot(slot: std.sync.Shared<std.sync.Atomic<u32>>) -> u16 needs { std.sys.Clock } {
+    let dl: u64 = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < dl {
+        let p: u32 = slot.with { a => a.load(std.sync.Ordering.Acquire) }
+        if p != 0u32 {
+            return p.to_u16()
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    0u16
+}
+
+priv fn live_checks(site_port: u16, mcp_port: u16, tmp_path: str) -> bool needs { http.Client, std.sys.Fs } fails { http.ClientError, std.sys.IoError } {
+    let base = "http://127.0.0.1:${site_port}"
+    let init = rpc("1", "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}")
+    let init_resp = rpc_call(mcp_port, init)?
+    assert init_resp.contains("\"protocolVersion\"")
+    let (s_note, _ct, _t) = post_mcp(mcp_port, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    assert s_note == 202u16
+
+    let listed = rpc_call(mcp_port, rpc("2", "tools/list", "{}"))?
+    assert listed.contains("\"navigate\"")
+    assert listed.contains("\"screenshot\"")
+
+    let nav = rpc_call(mcp_port, call_tool("3", "navigate", "{\"url\":\"${base}/index.html\"}"))?
+    let nav_text = tool_text(nav) ?? ""
+    assert nav_text.contains("title: Browser MCP Test Site")
+    assert nav_text.contains("url: ${base}/index.html")
+
+    let text = rpc_call(mcp_port, call_tool("4", "get_text", "{}"))?
+    let page_text = tool_text(text) ?? ""
+    assert page_text.contains("Browser MCP Test Site")
+    assert page_text.contains("Increment")
+
+    let html = rpc_call(mcp_port, call_tool("5", "get_html", "{}"))?
+    let page_html = tool_text(html) ?? ""
+    assert page_html.contains("<h1 id=\"heading\">")
+    assert page_html.contains("app.js")
+
+    let ev = rpc_call(mcp_port, call_tool("6", "evaluate", "{\"js\":\"1 + 2\"}"))?
+    assert (tool_text(ev) ?? "") == "3"
+    let ev_obj = rpc_call(mcp_port, call_tool("7", "evaluate", "{\"js\":\"({ ok: true, n: [1, 2] })\"}"))?
+    assert (tool_text(ev_obj) ?? "") == "{\"ok\":true,\"n\":[1,2]}"
+
+    let _ = rpc_call(mcp_port, call_tool("8", "click", "{\"selector\":\"#inc\"}"))?
+    let _ = rpc_call(mcp_port, call_tool("9", "click", "{\"selector\":\"#inc\"}"))?
+    let counter = rpc_call(mcp_port, call_tool("10", "evaluate", "{\"js\":\"document.getElementById('counter').textContent\"}"))?
+    assert (tool_text(counter) ?? "") == "\"2\""
+
+    let typed = rpc_call(mcp_port, call_tool("11", "type_text", "{\"selector\":\"#name\",\"text\":\"Ada\"}"))?
+    assert (tool_text(typed) ?? "") == "Ada"
+    let echo = rpc_call(mcp_port, call_tool("12", "evaluate", "{\"js\":\"document.getElementById('echo').textContent\"}"))?
+    assert (tool_text(echo) ?? "") == "\"Echo: Ada\""
+
+    let vp = rpc_call(mcp_port, call_tool("13", "viewport", "{\"width\":800,\"height\":600}"))?
+    assert (tool_text(vp) ?? "") == "viewport: 800x600"
+    let dims = rpc_call(mcp_port, call_tool("14", "evaluate", "{\"js\":\"window.innerWidth + 'x' + window.innerHeight\"}"))?
+    assert (tool_text(dims) ?? "") == "\"800x600\""
+
+    let shot = rpc_call(mcp_port, call_tool("15", "screenshot", "{}"))?
+    let shot_path = tool_text(shot) ?? ""
+    assert shot_path.starts_with(tmp_path)
+    assert shot_path.ends_with(".png")
+    let png = std.sys.Fs.read(shot_path)?
+    assert png.len() > 1000u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+
+    let bad = rpc_call(mcp_port, call_tool("16", "click", "{\"selector\":\"#does-not-exist\"}"))?
+    assert is_error_result(bad)
+
+    let _ = rpc_call(mcp_port, call_tool("17", "navigate", "{\"url\":\"${base}/page2.html\"}"))?
+    let p2 = rpc_call(mcp_port, call_tool("18", "get_text", "{}"))?
+    assert (tool_text(p2) ?? "").contains("Page Two")
+
+    let health = http.Client.execute(http.ClientRequest.get("http://127.0.0.1:${mcp_port}/health"))?
+    assert health.status == 200u16
+    assert health.text()? == "ok\n"
+    true
+}

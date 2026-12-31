@@ -1,0 +1,42 @@
+/// Launches Chromium, opens a page (URL from the first argument or a built-in `data:` page),
+/// prints its title and URL, and writes a PNG screenshot to `/tmp/cdp-shot.png`.
+namespace cdp_example
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup } { run() }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.HostLookup, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let args: Vec<str> = std.os.args()
+    let target: str = if args.len() > 0u64 {
+        args[0].clone()
+    } else {
+        "data:text/html,<title>cdp example</title><h1>Hello from Blood CDP</h1>"
+    }
+    let b: cdp.Browser = try { cdp.launch(cdp.Options.default())? } catch {
+        e => {
+            std.sys.Stdio.eprintln("launch failed: $e")
+            return 1
+        },
+    }
+    defer cdp.close(move b)
+    let outcome: Result<(), cdp.Error> = try {
+        let product: str = cdp.version(mut b)?
+        let p: cdp.Page = cdp.new_page(mut b)?
+        cdp.set_viewport(mut b, p, 800u64, 600u64)?
+        cdp.navigate(mut b, p, target, 15_000u64)?
+        let t: str = cdp.title(mut b, p)?
+        let u: str = cdp.url(mut b, p)?
+        let png: Vec<u8> = cdp.screenshot(mut b, p)?
+        std.sys.Fs.write("/tmp/cdp-shot.png", png) ?? ()
+        std.sys.Stdio.write_out("browser: $product\ntitle: $t\nurl: $u\nwrote /tmp/cdp-shot.png\n") ?? ()
+        ()
+    }
+    match outcome {
+        .Ok(_) => 0,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("cdp failed: $e")
+            1
+        },
+    }
+}

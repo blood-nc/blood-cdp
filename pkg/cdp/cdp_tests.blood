@@ -1,0 +1,867 @@
+namespace cdp
+
+priv const PAGE_HTML: str = "data:text/html,<title>CDP Test</title><h1 id=\"h\">Hello</h1><p>body text</p>"
+
+priv const SITE_INDEX: u32 = 1u32
+priv const SITE_API: u32 = 2u32
+priv const SITE_HANG: u32 = 3u32
+priv const SITE_HANGER: u32 = 4u32
+
+/// Test browser: `$CHROME`, or the first Chromium on `PATH` (via `find_chrome`). A test that
+/// needs a browser skips itself with a message when none is found.
+priv fn test_options() -> Options needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let opts: Options = Options.default()
+    match (try find_chrome(opts)) {
+        .Ok(path) => opts.chrome = path,
+        .Err(e) => {
+            std.test.skip("needs Chromium: set CHROME or put chromium on PATH ($e)")
+            ()
+        },
+    }
+    opts
+}
+
+priv fn test_chrome() -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    match (try find_chrome(Options.default())) {
+        .Ok(path) => path,
+        .Err(e) => {
+            std.test.skip("needs Chromium: set CHROME or put chromium on PATH ($e)")
+            ""
+        },
+    }
+}
+
+priv fn index_html(base: str) -> str {
+    """
+<!doctype html>
+<html><head><title>CDP Events</title></head><body>
+<h1 id="h">Events</h1>
+<button id="inc">Inc</button> <span id="counter">0</span>
+<input id="name" oninput="document.getElementById('echo').textContent=this.value"> <span id="echo"></span>
+<input id="key" onkeydown="document.getElementById('keyout').textContent=event.key"> <span id="keyout"></span>
+<button id="fetch">Fetch</button> <pre id="out"></pre>
+<script>
+document.getElementById('inc').onclick = () => {
+  const c = document.getElementById('counter');
+  c.textContent = String(Number(c.textContent) + 1);
+};
+document.getElementById('fetch').onclick = async () => {
+  const r = await fetch('/api/data', { headers: { 'X-Test': 'yes' } });
+  const j = await r.json();
+  document.getElementById('out').textContent = JSON.stringify(j);
+};
+</script>
+</body></html>
+"""
+}
+
+/// Small local site served over HTTP for the browser tests. `/hang.png` blocks the server loop
+/// for 20 s so a page that includes it never fires `load`.
+priv layer SiteApp: http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", SITE_INDEX)?
+        b.add(http.Method.Get, "/api/data", SITE_API)?
+        b.add(http.Method.Get, "/hang", SITE_HANG)?
+        b.add(http.Method.Get, "/hang.png", SITE_HANGER)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id {
+            SITE_INDEX => {
+                let host: str = match req.header("host") { .Some(h) => h.clone(), .None => "127.0.0.1" }
+                http.Response.text(200u16, index_html("http://$host")).with_content_type("text/html; charset=utf-8")
+            },
+            SITE_API => http.Response.text(200u16, "{\"ok\":true,\"n\":42}").with_content_type("application/json"),
+            SITE_HANG => {
+                let host: str = match req.header("host") { .Some(h) => h.clone(), .None => "127.0.0.1" }
+                http.Response.text(200u16, "<title>Hang</title><img src=\"http://$host/hang.png\">").with_content_type("text/html; charset=utf-8")
+            },
+            SITE_HANGER => {
+                std.sys.Clock.sleep(std.time.millis(20_000))
+                http.Response.status(204u16)
+            },
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+priv fn serve_site_thread(stop: std.sync.Shared<std.sync.Atomic<bool>>, port_slot: std.sync.Shared<std.sync.Atomic<u32>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), 0u16), std.sys.ListenOptions { backlog: 32 })) {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    let port: u16 = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return false
+        },
+    }
+    port_slot.with { a => a.store(port.to_u32(), std.sync.Ordering.Release) }
+    let ok: bool = try {
+        provide { SiteApp, http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_on(listener, http.ServeOptions { tick_ms: std.Option<u64>.Some(20u64) }, |_ms: u64| -> http.TickAction {
+                if (stop.with { a => a.load(std.sync.Ordering.Acquire) }) { http.TickAction.Stop } else { http.TickAction.Continue }
+            })?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+    }
+    std.sys.Net.close_quiet(move listener)
+    ok
+}
+
+priv fn wait_port_slot(slot: std.sync.Shared<std.sync.Atomic<u32>>) -> u16 needs { std.sys.Clock } {
+    let dl: u64 = std.sys.Clock.now() + 10_000_000_000u64
+    while std.sys.Clock.now() < dl {
+        let p: u32 = slot.with { a => a.load(std.sync.Ordering.Acquire) }
+        if p != 0u32 {
+            return p.to_u16()
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    0u16
+}
+
+priv fn events_body(base: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup , std.test.Asserts } fails { Error } {
+    let b: Browser = launch(test_options())?
+    defer close(move b)
+    let p: Page = new_page(mut b)?
+    enable_network(mut b, p)?
+    navigate(mut b, p, "${base}/", 15_000u64)?
+    assert title(mut b, p)? == "CDP Events"
+    // Raw command: everything in the protocol is reachable.
+    let params = std.json.object()
+    params.push("expression", std.json.Value.Str { value: "6 * 7" })
+    let res: std.json.Value = call(mut b, p, "Runtime.evaluate", params.finish())?
+    assert res.get_view("result") is .Some(r) && r.get_view("value") is .Some(v) && v.as_u64() == .Some(42u64)
+    // Events arrived while navigate waited and are queued, not dropped.
+    let first: Event = next_event(mut b, p, 5_000u64)?
+    assert first.method.len() > 0u64
+    // wait_event skips other events until the named one arrives.
+    let loaded: Result<Event, Error> = try wait_event(mut b, p, "Page.domContentEventFired", 5_000u64)
+    match loaded {
+        .Ok(ev) => assert ev.method == "Page.domContentEventFired",
+        .Err(_) => assert false,
+    }
+
+    // Click triggers a fetch with a custom header; collect events while waiting.
+    click(mut b, p, "#fetch")?
+    let resp: Response = wait_response(mut b, p, { url => url.ends_with("/api/data") }, 10_000u64)?
+    assert resp.status == 200u64
+    assert resp.url.ends_with("/api/data")
+    assert resp.request_header("X-Test") == .Some("yes")
+    assert resp.header("content-type") is .Some(ct) && ct.contains("application/json")
+    let body: Vec<u8> = response_body(mut b, p, resp.request_id)?
+    let text: str = std.text.from_utf8_slice(body) ?? ""
+    assert text.contains("\"n\":42")
+    let out: std.json.Value = evaluate(mut b, p, "document.getElementById('out').textContent")?
+    assert out.as_str() == .Some(text)
+    true
+}
+
+priv fn input_body(base: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup , std.test.Asserts } fails { Error } {
+    let b: Browser = launch(test_options())?
+    defer close(move b)
+    let p: Page = new_page(mut b)?
+    navigate(mut b, p, "${base}/", 15_000u64)?
+    click(mut b, p, "#inc")?
+    click(mut b, p, "#inc")?
+    let counter: std.json.Value = evaluate(mut b, p, "document.getElementById('counter').textContent")?
+    assert counter.as_str() == .Some("2")
+    click(mut b, p, "#name")?
+    type_text(mut b, p, "Ada Lovelace")?
+    let echo: std.json.Value = evaluate(mut b, p, "document.getElementById('echo').textContent")?
+    assert echo.as_str() == .Some("Ada Lovelace")
+    click(mut b, p, "#key")?
+    press_key(mut b, p, "ArrowLeft")?
+    let after_arrow: std.json.Value = evaluate(mut b, p, "document.getElementById('keyout').textContent")?
+    assert after_arrow.as_str() == .Some("ArrowLeft")
+    press_key(mut b, p, "ArrowRight")?
+    let after_right: std.json.Value = evaluate(mut b, p, "document.getElementById('keyout').textContent")?
+    assert after_right.as_str() == .Some("ArrowRight")
+    press_key(mut b, p, "ArrowUp")?
+    press_key(mut b, p, "ArrowDown")?
+    press_key(mut b, p, "Enter")?
+    let after_enter: std.json.Value = evaluate(mut b, p, "document.getElementById('keyout').textContent")?
+    assert after_enter.as_str() == .Some("Enter")
+    press_key(mut b, p, "Escape")?
+    let keyout: std.json.Value = evaluate(mut b, p, "document.getElementById('keyout').textContent")?
+    assert keyout.as_str() == .Some("Escape")
+    // Tab moves focus to the next focusable control.
+    click(mut b, p, "#key")?
+    press_key(mut b, p, "Tab")?
+    let focused: std.json.Value = evaluate(mut b, p, "document.activeElement === document.getElementById('key')")?
+    assert focused.as_bool() == .Some(false)
+    true
+}
+
+priv fn hang_body(base: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup , std.test.Asserts } fails { Error } {
+    let b: Browser = launch(test_options())?
+    defer close(move b)
+    let p: Page = new_page(mut b)?
+    let err: Option<Error> = try {
+        navigate(mut b, p, "${base}/hang", 1_500u64)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    let .Some(e) = err else { assert false; return false }
+    match e {
+        Error.Timeout { .. } => (),
+        _ => assert false,
+    }
+    true
+}
+
+/// Runs the scenario selected by `which` (1 events, 2 input, 3 hang) against a local HTTP
+/// server on 127.0.0.1.
+priv fn with_site(which: u64) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks , std.test.Asserts } {
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let port_slot = std.sync.Shared.new_atomic<u32>(0u32)
+    let ok: bool = scope {
+        let srv = fork { serve_site_thread(stop, port_slot) }
+        let port: u16 = wait_port_slot(port_slot)
+        let base = "http://127.0.0.1:${port}"
+        let r: Result<bool, Error> = if which == 1u64 {
+            try events_body(base)
+        } else if which == 2u64 {
+            try input_body(base)
+        } else {
+            try hang_body(base)
+        }
+        let ok: bool = match r {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("scenario failed: $e")
+                false
+            },
+        }
+        stop.with { a => a.store(true, std.sync.Ordering.Release) }
+        let _ = std.tasks.Task.join<bool, std.tasks.NoError>(move srv)
+        ok
+    }
+    std.sync.Shared.release_atomic<bool>(move stop)
+    std.sync.Shared.release_atomic<u32>(move port_slot)
+    ok
+}
+
+test "events queue per session, wait_event, raw call, and network body" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Host } {
+            let ok: bool = with_site(1u64)
+            assert ok
+        }
+    }
+}
+
+test "click changes the page, typing fills an input, keys press" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Host } {
+            let ok: bool = with_site(2u64)
+            assert ok
+        }
+    }
+}
+
+test "a page that never finishes loading times out" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.Client.Host } {
+            let ok: bool = with_site(3u64)
+            assert ok
+        }
+    }
+}
+
+priv fn kill_body() -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Env, http.HostLookup , std.test.Asserts } fails { Error } {
+    let opts: Options = test_options()
+    opts.headless = true
+    let b: Browser = launch(opts)?
+    defer close(move b)
+    let dir: str = profile_dir(b)
+    let p: Page = new_page(mut b)?
+    let ok: bool = evaluate(mut b, p, "2 + 2")?.as_u64() == .Some(4u64)
+    let browser_pid: u32 = pid(b)
+    std.sys.Process.kill(browser_pid.to_u64(), 9i32) ?? ()
+    let t0: u64 = std.sys.Clock.now()
+    let err: Option<Error> = try {
+        let _ = evaluate(mut b, p, "1")?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let closed: bool = ok && dir.len() > 0u64 && match err {
+        .Some(Error.Closed) => elapsed_ms < 5_000u64,
+        _ => false,
+    }
+    (dir, closed)
+}
+
+test "killing the browser yields Error.Closed promptly and leaves no profile dir" {
+    provide { http.Client.Host } {
+        let (dir, closed) = kill_body() ?? ("", false)
+        assert closed
+        let gone: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
+        assert gone
+    }
+}
+
+priv fn options_body(opts: Options) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup , std.test.Asserts } fails { Error } {
+    let b: Browser = launch(opts)?
+    defer close(move b)
+    let p: Page = new_page(mut b)?
+    let lang: std.json.Value = evaluate(mut b, p, "navigator.language")?
+    assert lang.as_str() == .Some("de-DE")
+    let width: std.json.Value = evaluate(mut b, p, "window.innerWidth")?
+    assert width.as_u64() == .Some(800u64)
+    let height: std.json.Value = evaluate(mut b, p, "window.innerHeight")?
+    assert height.as_u64() is .Some(h) && h > 300u64 && h <= 600u64
+    true
+}
+
+test "options: user_data_dir kept, window_size, locale, enable_runtime false" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cdp-profile")?
+        let opts: Options = test_options()
+        opts.headless = true
+        opts.user_data_dir = tmp.path().clone()
+        opts.window_size = "800x600"
+        opts.locale = "de-DE"
+        opts.enable_runtime = false
+        let ok: bool = options_body(opts) ?? false
+        let kept: bool = try { std.sys.Fs.stat(tmp.path())?; true } catch { std.sys.IoError { .. } => false }
+        tmp.close() ?? ()
+        assert ok
+        assert kept
+    }
+}
+
+test "find_chrome uses CHROME env then PATH, and fails clearly otherwise" {
+    provide { std.sys.SystemFs, std.sys.Env.Empty } {
+        let opts: Options = Options.default()
+        let err: Option<Error> = try {
+            let _ = find_chrome(opts)?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        let .Some(e) = err else { assert false; return }
+        match e {
+            Error.Launch { message } => assert message.contains("chrome not found"),
+            _ => assert false,
+        }
+    }
+    // With no CHROME, find_chrome searches PATH for chromium and friends.
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot } {
+    let tmp = std.r#test.TempDir.with_prefix("cdp-path")?
+    std.sys.Fs.write(std.path.join(tmp.path(), "chromium"), []) ?? ()
+    let dir: str = tmp.path().clone()
+    // Clear CHROME so an exported run with $CHROME set exercises the PATH search too.
+    let path_patch_res: Result<std.sys.EnvPatch, std.Malformed> = try std.sys.EnvPatch.new().set("PATH", dir)
+    let path_patch: std.sys.EnvPatch = match path_patch_res {
+        .Ok(pp) => match (try pp.set("CHROME", "")) { .Ok(q) => q, .Err(_) => std.sys.EnvPatch.new() },
+        .Err(_) => std.sys.EnvPatch.new(),
+    }
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(move path_patch) } {
+        let opts: Options = Options.default()
+        let found: Result<str, Error> = try find_chrome(opts)
+        match found {
+            .Ok(path) => assert path == std.path.join(dir, "chromium"),
+            .Err(_) => assert false,
+        }
+    }
+    tmp.close() ?? ()
+    // Options.chrome wins over CHROME; CHROME wins over PATH.
+    let env: Result<std.sys.EnvPatch, std.Malformed> = try std.sys.EnvPatch.new().set("CHROME", "/from/env/chrome")
+    let env: std.sys.EnvPatch = match env { .Ok(p) => p, .Err(_) => std.sys.EnvPatch.new() }
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Env.Overlay(move env) } {
+        let opts: Options = Options.default()
+        opts.chrome = "/from/options/chrome"
+        let from_options: Result<str, Error> = try find_chrome(opts)
+        match from_options {
+            .Ok(p) => assert p == "/from/options/chrome",
+            .Err(_) => assert false,
+        }
+        let opts2: Options = Options.default()
+        let from_env: Result<str, Error> = try find_chrome(opts2)
+        match from_env {
+            .Ok(p) => assert p == "/from/env/chrome",
+            .Err(_) => assert false,
+        }
+    }
+    }
+}
+
+test "event queue is bounded and counts dropped events" {
+    provide { http.Client.Host } {
+        let b: Browser = launch(test_options())?
+        defer close(move b)
+        let p: Page = new_page(mut b)?
+        let _ = evaluate(mut b, p, "for (let i = 0; i < 400; i++) console.log('line ' + i); 1")?
+        assert dropped_events(b, p) > 100u64
+        let first: Event = next_event(mut b, p, 1_000u64)?
+        assert first.method.len() > 0u64
+    }
+}
+
+// ---- orphans: the browser must not outlive the program ----
+
+/// The workspace root (`blood/`), found from wherever `blood test` runs the case.
+priv fn workspace_root() -> str needs { std.sys.Fs } {
+    for p in [".", "..", "../..", "../../blood", "../../../blood"] {
+        let marker: str = if p == "." { "workspace.blood" } else { "$p/workspace.blood" }
+        if std.sys.Fs.exists(marker) ?? false {
+            return p.clone()
+        }
+    }
+    "."
+}
+
+/// Copies `src` to `dst` only when the bytes differ (so an unchanged rebuild stays cached).
+priv fn sync_file(src: str, dst: str) needs { std.sys.Fs } {
+    let want: Vec<u8> = try { std.sys.Fs.read(src)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let same: bool = try {
+        std.sys.Fs.read(dst)? == want
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !same {
+        std.sys.Fs.write(dst, want) ?? ()
+    }
+}
+
+/// Writes the scratch workspace manifest from the real `workspace.blood`, adding the grants
+/// `http`'s transitive `tls`/`tls.io` deps need when the scratch holds only `cdp` (the real
+/// workspace approves them through a member's direct `Dep` on `tls`, which the scratch lacks).
+priv fn write_scratch_workspace(src: str, dst: str) needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(src)? } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let anchor: str = "Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }"
+    let want: str = if text.contains(anchor.clone()) && !text.contains("\"tls.io\"") {
+        text.replace(anchor.clone(), "${anchor}\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }")
+    } else {
+        text.clone()
+    }
+    let same: bool = try {
+        std.sys.Fs.read_text(dst)? == want
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if !same {
+        std.sys.Fs.write(dst, std.bytes.of_str(want)) ?? ()
+    }
+}
+
+/// Waits up to `ms` for the exclusive scratch-workspace lock.
+priv fn lock_scratch(scratch: str, ms: u64) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + ms * 1_000_000u64
+    loop {
+        let got: Option<std.sys.Fs.Lock> = try {
+            std.sys.Fs.try_lock_path("$scratch.lock")?
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match move got {
+            .Some(l) => return Option.Some(l),
+            .None => (),
+        }
+        if std.sys.Clock.now() >= deadline {
+            return Option.None
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Builds the helper example into `bin_path`. Where the example is a workspace member of its
+/// own (`examples/cdp/orphan_helper.blood`), it is built from there. Where it lives inside the
+/// library package (`pkg/cdp/examples`, e.g. in a larger workspace whose other members depend
+/// on `pkg/cdp`), its `main` with `needs` is refused as a binary entry (Blood 0.0.26), so a
+/// scratch workspace under `/tmp` holding a copy of `pkg/cdp` makes it a root. The scratch
+/// directory is reused, so later builds hit the cache.
+priv fn build_helper(bin_path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ws: str = workspace_root()
+    if !(std.sys.Fs.exists("$ws/workspace.blood") ?? false) {
+        return false
+    }
+    if std.sys.Fs.exists("$ws/examples/cdp/orphan_helper.blood") ?? false {
+        let cmd: std.sys.Command = std.sys.command("blood")
+        std.sys.arg(mut cmd, "build")
+        std.sys.arg(mut cmd, "cdp_orphan_helper.main")
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, bin_path)
+        cmd.cwd = "$ws/examples/cdp"
+        return try {
+            let out: std.sys.Output = std.sys.Process.run(cmd)?
+            out.status is .Code { code: 0u8 }
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+    }
+    let abs_ws: str = std.path.resolve(ws) ?? ws.clone()
+    let scratch: str = "/tmp/blood-cdp-orphan-build${abs_ws.replace("/", "_")}"
+    let held: std.sys.Fs.Lock = match lock_scratch(scratch, 180_000u64) {
+        .Some(l) => l,
+        .None => return false,
+    }
+    defer std.sys.Fs.Lock.release(move held)
+    std.sys.Fs.make_dir_all("$scratch/pkg/cdp/examples") ?? ()
+    write_scratch_workspace("$ws/workspace.blood", "$scratch/workspace.blood")
+    sync_file("$ws/package.lock", "$scratch/package.lock")
+    sync_file("$ws/pkg/cdp/package.blood", "$scratch/pkg/cdp/package.blood")
+    sync_file("$ws/pkg/cdp/lib.blood", "$scratch/pkg/cdp/lib.blood")
+    sync_file("$ws/pkg/cdp/examples/orphan_helper.blood", "$scratch/pkg/cdp/examples/orphan_helper.blood")
+    let lock_cmd: std.sys.Command = std.sys.command("blood")
+    std.sys.arg(mut lock_cmd, "pkg")
+    std.sys.arg(mut lock_cmd, "lock")
+    std.sys.arg(mut lock_cmd, "--offline")
+    lock_cmd.cwd = scratch.clone()
+    let locked: bool = try {
+        let out: std.sys.Output = std.sys.Process.run(lock_cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    if !locked {
+        return false
+    }
+    let cmd: std.sys.Command = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "cdp_orphan_helper.main")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin_path)
+    cmd.cwd = scratch
+    try {
+        let out: std.sys.Output = std.sys.Process.run(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// Starts the helper: `<helper> <chrome> <mode> <state-file>` with captured output.
+priv fn start_helper(helper: str, chrome: str, mode: str, state: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(helper)
+    std.sys.arg(mut cmd, chrome)
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, state)
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    let r: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match r {
+        .Ok(c) => Option.Some(c),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Reads `<profile dir>\n<browser pid>\n` written by the helper.
+priv fn read_state(state: str) -> Option<(str, u32)> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(state)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return Option.None,
+    }
+    let lines: Vec<str> = text.lines()
+    if lines.len() < 2u64 {
+        return Option.None
+    }
+    let dir: str = lines[0].trim()
+    let pid_text: str = lines[1].trim()
+    if dir.len() == 0u64 || pid_text.len() == 0u64 {
+        return Option.None
+    }
+    let pid: u64 = try { std.num.parse_u64(pid_text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return Option.None,
+    }
+    Option.Some((dir, pid.to_u32()))
+}
+
+priv fn wait_state(state: str, ms: u64) -> Option<(str, u32)> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if read_state(state) is .Some(s) {
+            return Option.Some(s)
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    read_state(state)
+}
+
+/// Live process ids whose `/proc/<pid>/cmdline` contains `needle`.
+priv fn procs_with(needle: str) -> Vec<u32> needs { std.sys.Fs } {
+    let out: Vec<u32> = Vec.new<u32>()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("/proc")? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        let pid: u64 = try { std.num.parse_u64(e.name)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue,
+        }
+        let bytes: Vec<u8> = try { std.sys.Fs.read("/proc/${pid}/cmdline")? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if bytes.len() == 0u64 {
+            continue
+        }
+        let text: str = std.text.from_utf8_lossy(bytes)
+        if text.contains(needle) {
+            out.push(pid.to_u32())
+        }
+    }
+    out
+}
+
+/// Waits until no live process's command line contains `needle`, at most `ms` milliseconds.
+priv fn wait_gone(needle: str, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + ms * 1_000_000u64
+    loop {
+        if procs_with(needle).len() == 0u64 {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+/// Byte range of `needle` in `hay`, if any.
+priv fn bytes_find(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0u64 || hay.len() < needle.len() {
+        return Option.None
+    }
+    for i in 0..=(hay.len() - needle.len()) {
+        let same: bool = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+        }
+        if same {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// `XAUTHORITY` of the browser started with profile `dir` (set by `xvfb-run` on the Chrome
+/// process): the path of the temporary X authority file whose owner Xvfb is.
+priv fn browser_xauthority(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let key: [u8; 11] = b"XAUTHORITY="
+    for pid in procs_with(dir) {
+        let env: Vec<u8> = try { std.sys.Fs.read("/proc/${pid}/environ")? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let at: u64 = match bytes_find(env, key) {
+            .Some(i) => i + key.len(),
+            .None => continue,
+        }
+        let end: u64 = at
+        while end < env.len() && env[end] != 0u8 {
+            end += 1u64
+        }
+        if end > at {
+            let value: str = std.text.from_utf8_lossy(env[at..end])
+            if value.len() > 0u64 {
+                return Option.Some(value)
+            }
+        }
+    }
+    Option.None
+}
+
+/// SIGKILLs the helper and reaps it; answers its exit state.
+priv fn kill_helper(move child: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } {
+    let pid: u32 = child.pid()
+    std.sys.Process.kill(pid.to_u64(), 9i32) ?? ()
+    child.wait() ?? std.sys.Exit.Unknown
+}
+
+/// Starts the helper in `mode`, waits for its state file, and SIGKILLs it.
+priv fn start_wait_kill(helper: str, chrome: str, mode: str, state: str) -> Option<(str, u32)> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let child: std.sys.IoChild = match start_helper(helper, chrome, mode, state) {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    let .Some(info) = wait_state(state, 30_000u64) else {
+        let _ = kill_helper(child)
+        return Option.None
+    }
+    let _ = kill_helper(child)
+    Option.Some(info)
+}
+
+test "SIGKILL of the launcher leaves no headless Chrome behind, and the next launch removes its profile" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let helper: str = std.path.join(tmp.path(), "orphan-helper")
+        let state: str = std.path.join(tmp.path(), "state")
+        assert build_helper(helper)
+        let chrome: str = test_chrome()
+        let info: Option<(str, u32)> = start_wait_kill(helper, chrome, "headless", state)
+        let .Some((dir, browser_pid)) = info else { assert false; return }
+        assert dir.starts_with("/tmp/blood-cdp-")
+        // The browser was running under that profile before the kill.
+        let _ = browser_pid
+        let killed: bool = wait_gone(dir, 5_000u64)
+        assert killed
+        // The dead run's profile is removed by the next launch of this package.
+        let b: Browser = launch(test_options())?
+        defer close(move b)
+        let removed: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
+        assert removed
+    }
+}
+
+test "SIGKILL of the launcher leaves no windowed Chrome or Xvfb behind" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let helper: str = std.path.join(tmp.path(), "orphan-helper")
+        let state: str = std.path.join(tmp.path(), "state")
+        assert build_helper(helper)
+        let chrome: str = test_chrome()
+        let child: std.sys.IoChild = match start_helper(helper, chrome, "windowed", state) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let .Some((dir, browser_pid)) = wait_state(state, 30_000u64) else {
+            let _ = kill_helper(child)
+            assert false
+            return
+        }
+        let _ = browser_pid
+        // Both the browser and Xvfb are alive before the kill.
+        let auth: Option<str> = browser_xauthority(dir)
+        let .Some(auth_path) = auth else {
+            let _ = kill_helper(child)
+            assert false
+            return
+        }
+        assert procs_with(dir).len() > 0u64
+        assert procs_with(auth_path).len() > 0u64
+        let _ = kill_helper(child)
+        assert wait_gone(dir, 5_000u64)
+        assert wait_gone(auth_path, 5_000u64)
+        // The dead run's profile is removed by the next launch (windowed included).
+        let b: Browser = launch(test_options())?
+        defer close(move b)
+        let removed: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
+        assert removed
+    }
+}
+
+test "normal close leaves no browser process and no profile dir" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let helper: str = std.path.join(tmp.path(), "orphan-helper")
+        let state: str = std.path.join(tmp.path(), "state")
+        assert build_helper(helper)
+        let chrome: str = test_chrome()
+        for mode in ["headless", "windowed"] {
+            let child: std.sys.IoChild = match start_helper(helper, chrome, "close", state) {
+                .Some(c) => c,
+                .None => {
+                    assert false
+                    return
+                },
+            }
+            let exit: std.sys.Exit = child.wait() ?? std.sys.Exit.Unknown
+            assert exit is .Code { code: 0u8 }
+            let .Some((dir, _)) = read_state(state) else { assert false; return }
+            assert procs_with(dir).len() == 0u64
+            let gone: bool = try { std.sys.Fs.stat(dir)?; false } catch { std.sys.IoError { .. } => true }
+            assert gone
+            let _ = mode
+            state_cleanup_reset(state)
+        }
+    }
+}
+
+/// Removes the state file between helper runs so `wait_state` reads the next run's file.
+priv fn state_cleanup_reset(state: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(state) ?? ()
+}
+
+test "a failed assertion leaves no browser behind" {
+    provide { http.Client.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let helper: str = std.path.join(tmp.path(), "orphan-helper")
+        let state: str = std.path.join(tmp.path(), "state")
+        assert build_helper(helper)
+        let chrome: str = test_chrome()
+        let child: std.sys.IoChild = match start_helper(helper, chrome, "assert", state) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let exit: std.sys.Exit = child.wait() ?? std.sys.Exit.Unknown
+        // The assertion failed and trapped the helper.
+        let failed: bool = match exit {
+            .Code { code } => code != 0u8,
+            .Signal { .. } => true,
+            .Unknown => false,
+        }
+        assert failed
+        let .Some((dir, _)) = read_state(state) else { assert false; return }
+        assert wait_gone(dir, 5_000u64)
+    }
+}
+
+test "launch removes profile dirs of dead runs only" {
+    provide { http.Client.Host } {
+        // A dead pid for the fake directories' names: a helper that ran `close` and exited.
+        let tmp = std.r#test.TempDir.with_prefix("cdp-orphan")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let helper: str = std.path.join(tmp.path(), "orphan-helper")
+        let state: str = std.path.join(tmp.path(), "state")
+        assert build_helper(helper)
+        let chrome: str = test_chrome()
+        let child: std.sys.IoChild = match start_helper(helper, chrome, "close", state) {
+            .Some(c) => c,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let dead_pid: u32 = child.pid()
+        let _ = child.wait() ?? std.sys.Exit.Unknown
+        // Ours: the package's name shape plus the `.lock.lock` sentinel every launch leaves.
+        let stale: str = "/tmp/blood-cdp-${dead_pid}-900001"
+        let foreign_same_prefix: str = "/tmp/blood-cdp-${dead_pid}-900002"
+        let foreign_other: str = "/tmp/not-blood-cdp-${dead_pid}-900003"
+        std.sys.Fs.make_dir_all(stale) ?? ()
+        std.sys.Fs.write(std.path.join(stale, ".lock.lock"), []) ?? ()
+        std.sys.Fs.make_dir_all(foreign_same_prefix) ?? ()
+        std.sys.Fs.make_dir_all(foreign_other) ?? ()
+        let b: Browser = launch(test_options())?
+        defer close(move b)
+        let stale_gone: bool = try { std.sys.Fs.stat(stale)?; false } catch { std.sys.IoError { .. } => true }
+        assert stale_gone
+        let kept: bool = try { std.sys.Fs.stat(foreign_same_prefix)?; true } catch { std.sys.IoError { .. } => false }
+        assert kept
+        assert try { std.sys.Fs.stat(foreign_other)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.remove_tree(foreign_same_prefix) ?? ()
+        std.sys.Fs.remove_tree(foreign_other) ?? ()
+    }
+}

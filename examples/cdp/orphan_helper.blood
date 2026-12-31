@@ -1,0 +1,57 @@
+/// Helper for the orphan tests (`cdp_tests.blood`): launches Chromium with a profile directory
+/// of its own, records `<profile dir>` and `<browser pid>` in a state file, and then stays
+/// alive (`headless`, `windowed`), closes cleanly (`close`), or traps on a failed assertion
+/// (`assert`) so the test can see what the browser does when its launcher is gone.
+namespace cdp_orphan_helper
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    provide { http.DnsLookup } { run() }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.HostLookup, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: cdp_orphan_helper <chrome> <mode> <state-file>")
+        return 2
+    }
+    let mode: str = args[1].clone()
+    let state: str = args[2].clone()
+    let opts: cdp.Options = cdp.Options.default()
+    opts.chrome = args[0].clone()
+    opts.headless = mode != "windowed"
+    let b: cdp.Browser = try { cdp.launch(opts)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("launch failed: $e")
+            return 1
+        },
+    }
+    let dir: str = cdp.profile_dir(b)
+    let browser_pid: u32 = cdp.pid(b)
+    let text: str = "$dir\n$browser_pid\n"
+    std.sys.Fs.write(state, std.bytes.of_str(text)) ?? ()
+    if mode == "close" {
+        cdp.close(move b)
+        return 0
+    }
+    if mode == "assert" {
+        let run: Result<(), cdp.Error> = try {
+            let p: cdp.Page = cdp.new_page(mut b)?
+            let n: std.json.Value = cdp.evaluate(mut b, p, "1 + 2")?
+            assert n.as_u64() == .Some(999u64)
+            ()
+        }
+        match run {
+            .Ok(_) => (),
+            .Err(e) => std.sys.Stdio.eprintln("assert mode setup failed: $e"),
+        }
+        cdp.close(move b)
+        return 0
+    }
+    // headless / windowed: stay alive until the test kills this process (or the safety deadline).
+    let deadline: u64 = std.sys.Clock.now() + 120_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    cdp.close(move b)
+    0
+}

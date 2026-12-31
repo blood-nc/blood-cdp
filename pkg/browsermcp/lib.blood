@@ -1,0 +1,514 @@
+/// Browser MCP server: a small Model Context Protocol server over Streamable HTTP
+/// (stateless, JSON responses) that drives one Chromium page through `pkg/cdp`.
+namespace browsermcp
+
+pub const DEFAULT_PORT: u16 = 8791u16
+pub const VERSION: str = "0.1.0"
+
+/// How the server reaches the browser and which port it listens on.
+pub struct Config {
+    /// TCP port on 127.0.0.1.
+    pub port: u16 = DEFAULT_PORT
+    /// Run Chromium with `--headless=new` instead of a window under `xvfb-run -a`.
+    pub headless: bool = false
+    /// Directory where screenshots are written (empty: `$TMPDIR` or `/tmp`).
+    pub tmp_dir: str = ""
+}
+
+/// An error the server reports to its caller (startup, or a signal-driven exit).
+pub struct ServeError {
+    pub message: str,
+}
+
+/// Reads `BROWSER_MCP_PORT` and `BROWSER_MCP_HEADLESS=1` from the environment.
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let port: u16 = match std.sys.Env.var("BROWSER_MCP_PORT") {
+        .Some(text) => match (try {
+            let n: u64 = std.num.parse_u64(text.trim())?
+            Option.Some(n)
+        } catch {
+            std.Malformed { .. } => Option<u64>.None,
+            std.Overflow { .. } => Option<u64>.None,
+        }) {
+            .Some(n) if n > 0u64 && n <= 65535u64 => n.to_u16(),
+            _ => DEFAULT_PORT,
+        },
+        .None => DEFAULT_PORT,
+    }
+    let headless: bool = match std.sys.Env.var("BROWSER_MCP_HEADLESS") {
+        .Some(v) => v.trim() == "1" || v.trim() == "true",
+        .None => false,
+    }
+    Config { port, headless, tmp_dir: "" }
+}
+
+// ── Browser state ───────────────────────────────────────────────────────────────────────────
+
+priv const MAX_TEXT_CHARS: u64 = 8000u64
+priv const MAX_HTML_CHARS: u64 = 20000u64
+priv const NAV_TIMEOUT_MS: u64 = 15_000u64
+priv const DEFAULT_VIEWPORT_W: u64 = 1024u64
+priv const DEFAULT_VIEWPORT_H: u64 = 768u64
+
+/// Owns the lazily launched Chromium and the single page every tool acts on.
+pub struct BrowserState {
+    priv browser: Option<cdp.Browser>,
+    priv page: Option<cdp.Page>,
+    priv headless: bool,
+    priv tmp_dir: str,
+    priv seq: u64,
+}
+
+/// A failed tool call: the message goes back to the MCP client as an error result.
+struct ToolError {
+    message: str,
+}
+
+/// Creates browser state with no browser running yet.
+pub fn BrowserState.new(headless: bool, tmp_dir: str) -> BrowserState {
+    BrowserState { browser: .None, page: .None, headless, tmp_dir: tmp_dir.clone(), seq: 0u64 }
+}
+
+/// Launches Chromium on first use and opens one page with the default viewport.
+priv fn ensure_page(mut st: BrowserState) -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { cdp.Error } {
+    if st.page.is_some() {
+        return
+    }
+    let opts: cdp.Options = cdp.Options.default()
+    opts.headless = st.headless
+    let b: cdp.Browser = cdp.launch(opts)?
+    let made: Result<cdp.Page, cdp.Error> = try {
+        let p: cdp.Page = cdp.new_page(mut b)?
+        cdp.set_viewport(mut b, p, DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H)?
+        p
+    }
+    match made {
+        .Ok(p) => put_page(mut st, move b, p.clone()),
+        .Err(e) => {
+            cdp.close(move b)
+            fail e
+        },
+    }
+}
+
+/// Consumes the browser and page, if any, and shuts Chromium down.
+pub fn close_browser(move st: BrowserState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let BrowserState { browser, .. } = move st
+    if move browser is .Some(b) {
+        cdp.close(move b)
+    }
+}
+
+/// Takes the running browser and page out of `st` (launching on first use), or fails with a
+/// tool error. Put them back with `put_page` on every path after this succeeds.
+priv fn take_page(mut st: BrowserState) -> (cdp.Browser, cdp.Page) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    ensure_page(mut st) catch { e => fail cdp_fail(e) }
+    let browser = std.mem.replace<Option<cdp.Browser>>(mut st.browser, .None)
+    let .Some(b) = move browser else {
+        fail ToolError { message: "browser is not running" }
+    }
+    let p: cdp.Page = match st.page {
+        .Some(page) => page.clone(),
+        .None => {
+            cdp.close(move b)
+            fail ToolError { message: "browser is not running" }
+        },
+    }
+    (b, p)
+}
+
+priv fn put_page(mut st: BrowserState, move b: cdp.Browser, move p: cdp.Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let old = std.mem.replace<Option<cdp.Browser>>(mut st.browser, .Some(move b))
+    if move old is .Some(o) {
+        cdp.close(move o)
+    }
+    st.page = .Some(p)
+}
+
+// ── Tool definitions ────────────────────────────────────────────────────────────────────────
+
+priv fn schema_object(properties: str, required: str) -> mcp.Schema fails { mcp.Error } {
+    let text = if required.len() > 0u64 {
+        "{\"type\":\"object\",\"properties\":${properties},\"required\":${required}}"
+    } else {
+        "{\"type\":\"object\",\"properties\":${properties}}"
+    }
+    let s: mcp.Schema = mcp.Schema.parse(text)?
+    s
+}
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let empty = "{}"
+    let url_props = "{\"url\":{\"type\":\"string\",\"description\":\"Absolute URL to open\"}}"
+    let js_props = "{\"js\":{\"type\":\"string\",\"description\":\"JavaScript expression to evaluate in the page\"}}"
+    let sel_props = "{\"selector\":{\"type\":\"string\",\"description\":\"CSS selector\"}}"
+    let type_props = "{\"selector\":{\"type\":\"string\",\"description\":\"CSS selector of the input\"},\"text\":{\"type\":\"string\",\"description\":\"Text to type\"}}"
+    let vp_props = "{\"width\":{\"type\":\"integer\",\"description\":\"Viewport width in CSS pixels\"},\"height\":{\"type\":\"integer\",\"description\":\"Viewport height in CSS pixels\"}}"
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("navigate", "Open a URL in the browser and return the page title and final URL.", schema_object(url_props, "[\"url\"]")?),
+        mcp.Tool.new("evaluate", "Evaluate a JavaScript expression in the page and return its JSON-encoded value.", schema_object(js_props, "[\"js\"]")?),
+        mcp.Tool.new("screenshot", "Capture a PNG screenshot of the viewport and return the path of the saved file.", schema_object(empty, "")?),
+        mcp.Tool.new("get_text", "Return document.body.innerText, truncated to 8000 characters.", schema_object(empty, "")?),
+        mcp.Tool.new("get_html", "Return the page's outerHTML, truncated to 20000 characters.", schema_object(empty, "")?),
+        mcp.Tool.new("click", "Click the first element matching a CSS selector.", schema_object(sel_props, "[\"selector\"]")?),
+        mcp.Tool.new("type_text", "Set the value of the input matching a CSS selector and dispatch an input event.", schema_object(type_props, "[\"selector\",\"text\"]")?),
+        mcp.Tool.new("viewport", "Resize the browser viewport in CSS pixels.", schema_object(vp_props, "[\"width\",\"height\"]")?),
+    ]
+    let c: mcp.Catalog = mcp.Catalog.new(tools: move tools)?
+    c
+}
+
+// ── Argument helpers ────────────────────────────────────────────────────────────────────────
+
+priv fn parse_args(raw: str) -> std.json.Value fails { ToolError } {
+    let parsed = try std.json.Value.parse(raw)
+    match parsed {
+        .Ok(v) => {
+            if v.is_object() { v } else { fail ToolError { message: "arguments must be a JSON object" } }
+        },
+        .Err(_) => fail ToolError { message: "arguments are not valid JSON" },
+    }
+}
+
+priv fn arg_str(args: std.json.Value, name: str) -> str fails { ToolError } {
+    match args.get_view(name) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => fail ToolError { message: "argument \"$name\" must be a string" },
+        },
+        .None => fail ToolError { message: "missing required argument \"$name\"" },
+    }
+}
+
+priv fn arg_u64(args: std.json.Value, name: str) -> u64 fails { ToolError } {
+    match args.get_view(name) {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => fail ToolError { message: "argument \"$name\" must be a non-negative integer" },
+        },
+        .None => fail ToolError { message: "missing required argument \"$name\"" },
+    }
+}
+
+priv fn quote_js(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values on a char boundary.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let seen = 0u64
+    for (at, _c) in s.char_indices() {
+        if seen >= max_chars {
+            return s[..at].clone()
+        }
+        seen += 1u64
+    }
+    s.clone()
+}
+
+// ── Tools ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn cdp_fail(e: cdp.Error) -> ToolError {
+    ToolError { message: "browser error: $e" }
+}
+
+priv fn tool_navigate(mut st: BrowserState, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let url: str = arg_str(args, "url")?
+    let (b, p) = take_page(mut st)?
+    let done: Result<(str, str), cdp.Error> = try {
+        cdp.navigate(mut b, p, url, NAV_TIMEOUT_MS)?
+        let t: str = cdp.title(mut b, p)?
+        let u: str = cdp.url(mut b, p)?
+        (t, u)
+    }
+    put_page(mut st, move b, p.clone())
+    match done {
+        .Ok((t, u)) => "title: $t\nurl: $u",
+        .Err(e) => fail cdp_fail(e),
+    }
+}
+
+priv fn tool_evaluate(mut st: BrowserState, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let js: str = arg_str(args, "js")?
+    let (b, p) = take_page(mut st)?
+    let res: Result<str, cdp.Error> = try {
+        let v: std.json.Value = cdp.evaluate(mut b, p, js)?
+        v.encode()
+    }
+    put_page(mut st, move b, p.clone())
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail cdp_fail(e),
+    }
+}
+
+priv fn tool_screenshot(mut st: BrowserState) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let base: str = if st.tmp_dir.len() > 0u64 {
+        st.tmp_dir.clone()
+    } else {
+        match std.sys.Env.var("TMPDIR") {
+            .Some(d) if d.len() > 0u64 => d.clone(),
+            _ => "/tmp",
+        }
+    }
+    let dir: str = if base.ends_with("/") { base[..base.len() - 1u64].clone() } else { base }
+    st.seq += 1u64
+    let stamp: str = std.text.show(std.sys.Clock.wall().ns)
+    let path = "$dir/browsermcp-${std.sys.Process.pid()}-${st.seq}-${stamp}.png"
+    let (b, p) = take_page(mut st)?
+    let shot: Result<Vec<u8>, cdp.Error> = try cdp.screenshot(mut b, p)
+    put_page(mut st, move b, p.clone())
+    let png: Vec<u8> = match shot {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail cdp_fail(e),
+    }
+    let wrote = try std.sys.Fs.write(path, png)
+    match wrote {
+        .Ok(_) => path,
+        .Err(e) => fail ToolError { message: "cannot write screenshot $path: $e" },
+    }
+}
+
+priv fn eval_as_text(mut st: BrowserState, js: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let (b, p) = take_page(mut st)?
+    let res: Result<str, cdp.Error> = try {
+        let v: std.json.Value = cdp.evaluate(mut b, p, js)?
+        match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => v.encode(),
+        }
+    }
+    put_page(mut st, move b, p.clone())
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail cdp_fail(e),
+    }
+}
+
+priv fn tool_get_text(mut st: BrowserState) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let text: str = eval_as_text(mut st, "document.body ? document.body.innerText : ''")?
+    truncate_chars(text, MAX_TEXT_CHARS)
+}
+
+priv fn tool_get_html(mut st: BrowserState) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let html: str = eval_as_text(mut st, "document.documentElement ? document.documentElement.outerHTML : ''")?
+    truncate_chars(html, MAX_HTML_CHARS)
+}
+
+priv fn tool_click(mut st: BrowserState, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let sel: str = arg_str(args, "selector")?
+    let js = "(() => { const el = document.querySelector(${quote_js(sel)}); if (!el) throw new Error('no element matches selector'); el.click(); return 'clicked'; })()"
+    eval_as_text(mut st, js)?
+}
+
+priv fn tool_type_text(mut st: BrowserState, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let sel: str = arg_str(args, "selector")?
+    let text: str = arg_str(args, "text")?
+    let js = "(() => { const el = document.querySelector(${quote_js(sel)}); if (!el) throw new Error('no element matches selector'); el.value = ${quote_js(text)}; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return el.value; })()"
+    eval_as_text(mut st, js)?
+}
+
+priv fn tool_viewport(mut st: BrowserState, args: std.json.Value) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let width: u64 = arg_u64(args, "width")?
+    let height: u64 = arg_u64(args, "height")?
+    if width == 0u64 || height == 0u64 {
+        fail ToolError { message: "width and height must be positive" }
+    }
+    let (b, p) = take_page(mut st)?
+    let res: Result<(), cdp.Error> = try cdp.set_viewport(mut b, p, width, height)
+    put_page(mut st, move b, p.clone())
+    match res {
+        .Ok(_) => "viewport: ${width}x${height}",
+        .Err(e) => fail cdp_fail(e),
+    }
+}
+
+priv fn run_tool(mut st: BrowserState, name: str, raw_args: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+    let args: std.json.Value = parse_args(raw_args)?
+    match name {
+        "navigate" => tool_navigate(mut st, args)?,
+        "evaluate" => tool_evaluate(mut st, args)?,
+        "screenshot" => tool_screenshot(mut st)?,
+        "get_text" => tool_get_text(mut st)?,
+        "get_html" => tool_get_html(mut st)?,
+        "click" => tool_click(mut st, args)?,
+        "type_text" => tool_type_text(mut st, args)?,
+        "viewport" => tool_viewport(mut st, args)?,
+        _ => fail ToolError { message: "unknown tool \"$name\"" },
+    }
+}
+
+// ── Server state and MCP session handling ───────────────────────────────────────────────────
+
+/// One MCP session plus the browser it drives. Protected by the server's mutex.
+pub struct ServerState {
+    priv browser: BrowserState,
+    priv session: mcp.Session,
+}
+
+/// Creates a server state with a fresh MCP session (no browser launched yet).
+pub fn ServerState.new(config: Config) -> ServerState fails { mcp.Error } {
+    let catalog: mcp.Catalog = build_catalog()?
+    let session: mcp.Session = mcp.Session.new(mcp.Session.Config.new("browsermcp", VERSION.clone()), move catalog)?
+    ServerState { browser: BrowserState.new(config.headless, config.tmp_dir), session }
+}
+
+/// Consumes the browser, if one was launched.
+pub fn ServerState.close(move st: ServerState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let ServerState { browser, .. } = move st
+    close_browser(move browser)
+}
+
+/// Feeds one JSON-RPC message to the session, runs any tool it calls, and returns the compact
+/// JSON-RPC response bodies in order (empty for notifications).
+pub fn ServerState.handle(mut st: ServerState, message: [u8]) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let out = Vec.new<Vec<u8>>()
+    let ev: Option<mcp.Event> = st.session.feed(message)
+    if move ev is .Some(.CallTool { call }) {
+        let result: mcp.Tool.Result = match (try run_tool(mut st.browser, call.name, call.arguments_raw)) {
+            .Ok(text) => mcp.Tool.Result.text(move text),
+            .Err(e) => mcp.Tool.Result.error(e.message),
+        }
+        let _ = st.session.reply_tool(call.id, move result)
+    }
+    let frames: Vec<mcp.Outbound> = st.session.take_outbound()
+    for frame in move frames {
+        out.push(std.bytes.Bytes.into_vec(move frame.bytes))
+    }
+    out
+}
+
+/// The process-wide server: one mutex around the session and the browser, so one request runs
+/// at a time and there is a single logical MCP session.
+pub struct Server {
+    priv state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+}
+
+/// Creates a server (with its MCP session; the browser starts on the first tool call).
+pub fn Server.new(config: Config) -> Server fails { mcp.Error } {
+    let st: ServerState = ServerState.new(config)?
+    Server { state: std.sync.Shared.new_mutex<ServerState>(move st) }
+}
+
+/// Handles one JSON-RPC POST body; returns the response bodies (empty for notifications).
+pub fn Server.handle(mut s: Server, message: Vec<u8>) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    std.sync.Shared.with_mutex(s.state, |mut st: ServerState| -> Vec<Vec<u8>> {
+        st.handle(message.view_of())
+    })
+}
+
+/// Shuts the browser down (if launched) and releases the shared state.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let shared: std.sync.Shared<std.sync.Mutex<ServerState>> = s.state
+    std.sync.Shared.release_mutex_with(move shared, |move st: ServerState| -> () {
+        st.close()
+    })
+}
+
+/// Keeps a shared reference to the server state for the HTTP layer; release with
+/// `ServerHandle.release`.
+pub struct ServerHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+}
+
+/// A second reference to the same server state (for the HTTP layer in a `provide`).
+pub fn ServerHandle.share(s: ServerHandle) -> ServerHandle {
+    ServerHandle { state: std.sync.Shared.share<std.sync.Mutex<ServerState>>(s.state) }
+}
+
+/// Drops this reference to the server state.
+pub fn ServerHandle.release(move h: ServerHandle) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move h.state, |move st: ServerState| -> () {
+        st.close()
+    })
+}
+
+/// Borrows a handle to `s`'s state without consuming `s`.
+pub fn Server.shared(s: Server) -> ServerHandle {
+    ServerHandle { state: std.sync.Shared.share<std.sync.Mutex<ServerState>>(s.state) }
+}
+
+// ── HTTP server ─────────────────────────────────────────────────────────────────────────────
+
+priv const ROUTE_MCP: u32 = 1u32
+priv const ROUTE_HEALTH: u32 = 2u32
+
+/// The HTTP handler: `POST /mcp` answers JSON-RPC, `GET /health` reports liveness.
+pub layer BrowserMCP.Http(state: std.sync.Shared<std.sync.Mutex<ServerState>>): http.App needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/mcp", ROUTE_MCP)?
+        b.add(http.Method.Get, "/health", ROUTE_HEALTH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id {
+            ROUTE_MCP => {
+                let replies: Vec<Vec<u8>> = std.sync.Shared.with_mutex(state, |mut st: ServerState| -> Vec<Vec<u8>> {
+                    st.handle(req.body_bytes())
+                })
+                if replies.len() == 0u64 {
+                    return http.Response.empty(202u16)
+                }
+                let first: Vec<u8> = replies[0].clone()
+                http.Response.bytes(200u16, move first).with_content_type("application/json")
+            },
+            ROUTE_HEALTH => http.Response.text(200u16, "ok\n"),
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+/// Serves the MCP endpoint on 127.0.0.1:`port` until SIGINT or SIGTERM. Needs the ambient host
+/// layers (or a test's `provide`), plus `std.tasks.PoolTasks` and `http.HostLookup`.
+pub fn serve(config: Config) -> Result<(), ServeError> needs { std.sys.Host, http.HostLookup } {
+    let server: Server = match (try Server.new(config)) {
+        .Ok(s) => s,
+        .Err(mcp.Error { message, .. }) => return .Err(ServeError { message: "cannot start MCP session: $message" }),
+    }
+    let listener: std.os.Fd = match (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), config.port), std.sys.ListenOptions { backlog: 128 })) {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            server.close()
+            return .Err(ServeError { message: "listen failed: $e" })
+        },
+    }
+    let signals = match (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])) {
+        .Ok(sg) => sg,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            server.close()
+            return .Err(ServeError { message: "signals failed: $e" })
+        },
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<ServerState>> = std.sync.Shared.share<std.sync.Mutex<ServerState>>(server.state)
+    let ran: Result<(), ServeError> = try {
+        provide { BrowserMCP.Http(shared) } {
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+        }
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(ServeError { message: "server I/O failed" }),
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => .Err(ServeError { message: "route conflict" }),
+    }
+    std.sys.Net.close_quiet(move listener)
+    let closed = try std.sys.Signals.close(move signals)
+    std.sync.Shared.release_mutex_with(move shared, |move st: ServerState| -> () {
+        st.close()
+    })
+    server.close()
+    match ran {
+        .Err(e) => .Err(e),
+        .Ok(_) => match closed {
+            .Ok(_) => .Ok(()),
+            .Err(_) => .Err(ServeError { message: "cannot close the signal watcher" }),
+        },
+    }
+}

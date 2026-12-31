@@ -1,0 +1,1234 @@
+/// Chrome DevTools Protocol client: launches a Chromium process and drives its pages over
+/// the browser WebSocket (flattened target sessions).
+namespace cdp
+
+/// Where Chromium lives and how it starts.
+pub struct Options {
+    /// Explicit Chrome binary. Empty means: `$CHROME`, then the first of `chromium`,
+    /// `chromium-browser`, `google-chrome`, `google-chrome-stable`, `chrome` on `PATH`.
+    pub chrome: str = ""
+    /// Run with `--headless=new` instead of a window under `xvfb-run -a`.
+    pub headless: bool = false
+    /// Extra command-line flags passed to Chromium before the initial `about:blank`.
+    pub extra_args: Vec<str> = []
+    /// Profile directory to use. Empty creates a temporary directory under `/tmp` that `close`
+    /// removes (and that a later launch removes if the run before died without closing);
+    /// a caller-provided directory is kept on `close`.
+    pub user_data_dir: str = ""
+    /// Window size as `WIDTH,HEIGHT` or `WIDTHxHEIGHT` (e.g. `"1280,720"`). Empty leaves the
+    /// browser default.
+    pub window_size: str = ""
+    /// Browser UI language and accept-languages (e.g. `"en-US"`). Empty leaves the default.
+    pub locale: str = ""
+    /// Send `Runtime.enable` on `new_page`. `Runtime.evaluate` works without it; set `false`
+    /// to keep the page's console/exception events off the wire.
+    pub enable_runtime: bool = true
+}
+
+/// Defaults: discover Chrome (`$CHROME`, then `PATH`), windowed under `xvfb-run -a`, no extra flags.
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Everything that can go wrong talking to the browser.
+@derive(Eq, Show)
+pub enum Error {
+    /// Chromium could not be started or never published its DevTools port.
+    Launch { message: str }
+    /// No reply or awaited event arrived before the deadline.
+    Timeout { method: str }
+    /// The browser answered with a CDP error (or an unusable payload).
+    Protocol { code: i64, message: str }
+    /// The DevTools WebSocket closed.
+    Closed
+    /// The WebSocket transport itself failed.
+    Ws { message: str }
+}
+
+/// One CDP event delivered on a session (or on the browser when `page` is a browser-level call).
+pub struct Event {
+    pub method: str
+    pub params: std.json.Value
+}
+
+/// A finished `Network.responseReceived`, joined with the request's headers.
+pub struct Response {
+    pub url: str
+    pub status: u64
+    pub request_headers: Vec<(str, str)>
+    pub headers: Vec<(str, str)>
+    pub request_id: str
+}
+
+/// Case-insensitive header lookup on a response's headers.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    for (k, v) in r.headers {
+        if std.text.eq_ignore_ascii_case(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Case-insensitive header lookup on a response's request headers.
+pub fn Response.request_header(r: Response, name: str) -> Option<str> {
+    for (k, v) in r.request_headers {
+        if std.text.eq_ignore_ascii_case(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv const DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+priv const LAUNCH_TIMEOUT_MS: u64 = 15_000u64
+priv const MAX_MESSAGE_BYTES: u64 = 67_108_864u64
+/// Events kept per session before the oldest are dropped.
+priv const MAX_EVENTS: u64 = 256u64
+/// How long `wait_response` waits for `requestWillBeSentExtraInfo` after `responseReceived`.
+priv const EXTRA_INFO_WAIT_NS: u64 = 400_000_000u64
+
+priv struct EventQueue {
+    events: Vec<Event>
+    dropped: u64
+}
+
+/// A running Chromium with its browser-level DevTools WebSocket. Structurally linear: consume
+/// it with `Browser.close`.
+pub struct Browser {
+    priv conn: http.WsConn
+    priv child: std.sys.IoChild
+    priv dir: str
+    priv own_dir: bool
+    priv lock: Option<std.sys.Fs.Lock>
+    priv pid_value: u32
+    priv port: u16
+    priv next_id: u64
+    priv enable_runtime: bool
+    priv queues: Map<str, EventQueue>
+}
+
+/// A page target attached as a flattened session on the browser connection.
+pub struct Page {
+    priv session_id: str
+}
+
+/// The flattened session id of `p`.
+pub fn Page.session_id(p: Page) -> str {
+    p.session_id.clone()
+}
+
+priv fn map_ws(move e: http.WsConnError, method: str) -> Error {
+    match move e {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => Error.Timeout { method: method.clone() },
+        http.WsConnError.Transport(http.FetchError.Network { .. }) => Error.Closed,
+        http.WsConnError.Transport(http.FetchError.Short {}) => Error.Closed,
+        http.WsConnError.Transport(http.FetchError.Cancelled {}) => Error.Closed,
+        other => Error.Ws { message: std.text.show(other) },
+    }
+}
+
+priv fn parse_port_file(text: str) -> Option<(u16, str)> {
+    let lines = text.lines()
+    if lines.len() < 2u64 {
+        return .None
+    }
+    let port_text: str = lines[0].trim()
+    let path: str = lines[1].trim()
+    if !path.starts_with("/") {
+        return .None
+    }
+    let port = try { std.num.parse_u64(port_text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if port == 0u64 || port > 65535u64 {
+        return .None
+    }
+    .Some((port.to_u16(), path.clone()))
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves the Chrome binary: `Options.chrome`, then `$CHROME`, then the usual names on `PATH`.
+pub fn find_chrome(options: Options) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if options.chrome.len() > 0u64 {
+        return options.chrome.clone()
+    }
+    if std.sys.Env.var_non_empty("CHROME") is .Some(from_env) {
+        return from_env
+    }
+    let path: str = match std.sys.Env.var("PATH") {
+        .Some(p) => p,
+        .None => "",
+    }
+    for dir in path.split(":") {
+        if dir.len() == 0u64 {
+            continue
+        }
+        for name in ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome"] {
+            let candidate: str = std.path.join(dir, name)
+            if file_exists(candidate) {
+                return candidate
+            }
+        }
+    }
+    fail Error.Launch { message: "chrome not found: set Options.chrome, the CHROME environment variable, or install chromium on PATH" }
+}
+
+priv fn remove_dir_retry(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..50u64 {
+        let ok: bool = try {
+            std.sys.Fs.remove_tree(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Prefix under `/tmp` of the profile directories this package creates itself.
+priv const OWN_DIR_PREFIX: str = "blood-cdp-"
+/// Watcher given to `sh` in windowed mode (and wherever `setpriv` is missing): fd 3 is the
+/// launcher's lifeline pipe (the child's stdin); the background watcher reads it until EOF
+/// (the launcher died, or `close`/a failed launch aborted the group) and then SIGKILLs the
+/// whole process group (`kill -KILL 0`), which holds `xvfb-run`, Chrome and Xvfb. The browser
+/// then replaces `sh` via `exec`, with its stdin on `/dev/null`.
+priv const WATCH_SCRIPT: str = "exec 3<&0; (while IFS= read -r l <&3; do :; done; kill -KILL 0) & exec \"$@\" < /dev/null"
+
+/// Whether `name` is exactly `<prefix><pid>-<ns>` with decimal `<pid>` and `<ns>`.
+priv fn is_own_dir_name(name: str) -> bool {
+    if !name.starts_with(OWN_DIR_PREFIX) || name.contains("/") {
+        return false
+    }
+    let rest: view str = name[OWN_DIR_PREFIX.len()..]
+    let dash: u64 = rest.find("-") ?? return false
+    let pid_part: view str = rest[..dash]
+    let ns_part: view str = rest[dash + 1u64..]
+    if pid_part.len() == 0u64 || ns_part.len() == 0u64 {
+        return false
+    }
+    let pid_ok: bool = try {
+        let _ = std.num.parse_u64(pid_part)?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false,
+    }
+    if !pid_ok {
+        return false
+    }
+    try {
+        let _ = std.num.parse_u64(ns_part)?
+        true
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false,
+    }
+}
+
+/// Profile directories under `/tmp` that this package created for an earlier launch whose owner
+/// is gone: a live launch holds an exclusive lock on `<dir>/.lock.lock`, which the kernel drops
+/// when the process dies. `keep` is skipped: a launch whose id starts with it is a live sibling
+/// (or `keep` itself).
+priv fn own_dir_leaves(keep: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = Vec.new<str>()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list("/tmp")?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for e in entries {
+        if !is_own_dir_name(e.name) || e.name == keep || e.name.starts_with(keep) {
+            continue
+        }
+        let rest: view str = e.name[OWN_DIR_PREFIX.len()..]
+        let dash: u64 = rest.find("-") ?? rest.len()
+        let pid_text: str = rest[..dash].clone()
+        let pid: u32 = (try { std.num.parse_u64(pid_text)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        }).to_u32()
+        let path: str = std.path.join("/tmp", e.name)
+        // Only directories a launch of this package made: every one of them has the lock
+        // sentinel `try_lock_path` leaves at `<dir>/.lock.lock`.
+        if !file_exists(std.path.join(path, ".lock.lock")) {
+            continue
+        }
+        let stale: bool = try {
+            match std.sys.Fs.try_lock_path(std.path.join(path, "lock"))? {
+                .Some(lock) => {
+                    std.sys.Fs.Lock.release(move lock)
+                    true
+                },
+                .None => false,
+            }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        // Unlocked and its launcher pid gone. The pid check also closes the tiny window
+        // between a fresh launch creating its directory and taking the lock.
+        if stale && !pid_alive(pid) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// Removes profile directories of earlier runs in one `rm -rf` (Chrome trees are big and slow
+/// to delete through the service one file at a time); answers whether `rm` exited 0.
+priv fn remove_stale_dirs(dirs: Vec<str>) -> bool needs { std.sys.Process } {
+    if dirs.len() == 0u64 {
+        return true
+    }
+    let cmd: std.sys.Command = std.sys.command("/bin/rm")
+    std.sys.arg(mut cmd, "-rf")
+    for path in dirs {
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, path)
+    }
+    try {
+        let out: std.sys.Output = std.sys.Process.run(cmd)?
+        out.status is .Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+/// Spawns the browser so it dies with the thread that called `launch`. With `setpriv` the
+/// kernel does it (`--pdeathsig KILL`: Chrome gets SIGKILL as soon as the spawning thread
+/// ends); otherwise an `sh` watcher on the parent's stdin pipe SIGKILLs the browser process
+/// group on EOF.
+priv fn spawn_browser(move browser_cmd: std.sys.Command, opts: std.sys.SpawnOptions, use_setpriv: bool) -> Result<std.sys.IoChild, std.sys.IoError> needs { std.sys.Process } {
+    if use_setpriv {
+        let cmd: std.sys.Command = std.sys.command("/usr/bin/setpriv")
+        std.sys.arg(mut cmd, "--pdeathsig")
+        std.sys.arg(mut cmd, "KILL")
+        std.sys.arg(mut cmd, "--")
+        std.sys.arg(mut cmd, browser_cmd.program)
+        for a in browser_cmd.args {
+            std.sys.arg(mut cmd, a)
+        }
+        let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+        return started
+    }
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, WATCH_SCRIPT)
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, browser_cmd.program)
+    for a in browser_cmd.args {
+        std.sys.arg(mut cmd, a)
+    }
+    let watch_opts: std.sys.SpawnOptions = opts
+    watch_opts.stdin = std.sys.StdinMode.Pipe
+    try std.sys.spawn_io(cmd, watch_opts)
+}
+
+/// Whether process `pid` still exists (`kill(pid, 0)`; a signal is allowed: `EPERM`).
+priv fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0i32)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM,
+    }
+}
+
+/// Drops the live profile lock (if any) and removes the profile dir when this package created
+/// it. A failed launch, `close`, and the end of a run all leave the same state: nothing held.
+priv fn release_owned_dir(move lock: Option<std.sys.Fs.Lock>, dir: str, own_dir: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(held) = lock else {
+        if own_dir {
+            remove_dir_retry(dir)
+        }
+        return
+    }
+    std.sys.Fs.Lock.release(move held)
+    if own_dir {
+        remove_dir_retry(dir)
+    }
+}
+
+/// A fresh `/tmp/blood-cdp-<pid>-<ns>` name: the wall clock in ns past 1e18, bumped until the
+/// name does not exist yet.
+priv fn own_dir_next() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid: u32 = std.sys.Process.pid()
+    let ns: u64 = (std.sys.Clock.wall().ns - 1_000_000_000_000_000_000i64).to_u64()
+    loop (n: u64 = ns) {
+        let dir: str = "/tmp/blood-cdp-${pid}-${n}"
+        let taken: bool = try {
+            std.sys.Fs.stat(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !taken {
+            break dir
+        }
+        continue(n + 1u64)
+    }
+}
+
+/// Starts Chromium, waits for `<user-data-dir>/DevToolsActivePort`, and connects the browser
+/// WebSocket. Windowed mode runs the browser under `xvfb-run -a`. The browser dies with the
+/// thread that called `launch`, and profile directories this package left behind are removed.
+pub fn launch(options: Options) -> Browser
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let chrome: str = find_chrome(options)?
+    let own_dir: bool = options.user_data_dir.len() == 0u64
+    let dir: str = if own_dir {
+        // Never reuse a name (a lock file left by a dead launch must not become a live one).
+        own_dir_next()
+    } else {
+        options.user_data_dir.clone()
+    }
+    if own_dir {
+        let _ = remove_stale_dirs(own_dir_leaves(dir))
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail Error.Launch { message: "cannot create user data dir $dir" },
+    }
+    // Marks the profile as live: the kernel drops this lock when the process dies, which is how
+    // the next launch tells a dead run's directory from a running one's.
+    let lock: Option<std.sys.Fs.Lock> = if own_dir {
+        try {
+            match std.sys.Fs.try_lock_path(std.path.join(dir, "lock"))? {
+                .Some(held) => Option.Some(held),
+                .None => Option.None,
+            }
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let cmd: std.sys.Command = if options.headless {
+        std.sys.command(chrome)
+    } else {
+        let c: std.sys.Command = std.sys.command("/usr/bin/xvfb-run")
+        std.sys.arg(mut c, "-a")
+        std.sys.arg(mut c, chrome)
+        c
+    }
+    if options.headless {
+        std.sys.arg(mut cmd, "--headless=new")
+    }
+    std.sys.arg(mut cmd, "--no-sandbox")
+    std.sys.arg(mut cmd, "--disable-gpu")
+    std.sys.arg(mut cmd, "--remote-debugging-port=0")
+    std.sys.arg(mut cmd, "--user-data-dir=$dir")
+    if options.window_size.len() > 0u64 {
+        let ws: str = options.window_size.replace("x", ",")
+        std.sys.arg(mut cmd, "--window-size=$ws")
+    }
+    if options.locale.len() > 0u64 {
+        std.sys.arg(mut cmd, "--lang=${options.locale}")
+        std.sys.arg(mut cmd, "--accept-lang=${options.locale}")
+    }
+    for a in options.extra_args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "about:blank")
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions.piped()
+    opts.stdin = std.sys.StdinMode.Null
+    opts.stdout = std.sys.Stream.Null
+    opts.stderr = std.sys.Stream.Null
+    // Headless: the kernel's `setpriv --pdeathsig KILL` is enough. Windowed: `xvfb-run` would
+    // be killed without its EXIT trap, leaving Xvfb, so the process-group watcher is used; the
+    // same watcher is the fallback wherever `setpriv` is missing.
+    let use_setpriv: bool = options.headless && file_exists("/usr/bin/setpriv")
+    let child: std.sys.IoChild = try {
+        spawn_browser(move cmd, opts, use_setpriv)?
+    } catch {
+        std.sys.IoError { .. } => {
+            release_owned_dir(move lock, dir, own_dir)
+            fail Error.Launch { message: "cannot start $chrome" }
+        },
+    }
+    let port_file: str = std.path.join(dir, "DevToolsActivePort")
+    let start: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = LAUNCH_TIMEOUT_MS * 1_000_000u64
+    let found: Option<(u16, str)> = loop {
+        let text: Option<str> = try { Option.Some(std.sys.Fs.read_text(port_file)?) } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => Option.None,
+        }
+        if text is .Some(t) {
+            if parse_port_file(t) is .Some(parsed) {
+                break .Some(parsed)
+            }
+        }
+        let exited: bool = try { child.try_wait()? is .Some(_) } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exited {
+            break .None
+        }
+        if std.sys.Clock.now() - start >= budget_ns {
+            break .None
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let .Some((port, ws_path)) = found else {
+        child.abort()
+        release_owned_dir(move lock, dir, own_dir)
+        fail Error.Launch { message: "no DevToolsActivePort in $dir within ${LAUNCH_TIMEOUT_MS} ms" }
+    }
+    let url: str = "ws://127.0.0.1:${port}${ws_path}"
+    let cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: 10_000u64,
+        client: http.WsClientConfig {
+            max_frame_bytes: MAX_MESSAGE_BYTES,
+            max_message_bytes: MAX_MESSAGE_BYTES,
+        },
+    }
+    let conn: http.WsConn = try {
+        http.WsConn.connect(url, [], Option.None, cfg)?
+    } catch {
+        e => {
+            child.abort()
+            release_owned_dir(move lock, dir, own_dir)
+            fail map_ws(move e, "WsConn.connect")
+        },
+    }
+    let pid_value: u32 = child.pid()
+    Browser {
+        conn: move conn,
+        child,
+        dir,
+        own_dir,
+        lock,
+        pid_value,
+        port,
+        next_id: 0u64,
+        enable_runtime: options.enable_runtime,
+        queues: Map.new<str, EventQueue>(),
+    }
+}
+
+/// Closes the DevTools WebSocket, kills the browser process group, and removes the profile dir
+/// when this package created it (a caller-provided `Options.user_data_dir` is kept).
+pub fn close(move b: Browser) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } {
+    let Browser { conn, child, dir, own_dir, lock, .. } = move b
+    conn.close(http.WsClose.normal(), 1_000u64)
+    child.abort()
+    release_owned_dir(move lock, dir, own_dir)
+}
+
+/// The port the browser listens on.
+pub fn port(b: Browser) -> u16 {
+    b.port
+}
+
+/// The OS process id of the launched browser (or its `xvfb-run` wrapper in windowed mode).
+pub fn pid(b: Browser) -> u32 {
+    b.pid_value
+}
+
+/// The profile directory in use (removed on `close` unless `Options.user_data_dir` was set).
+pub fn profile_dir(b: Browser) -> str {
+    b.dir.clone()
+}
+
+/// How many events of `page`'s session were dropped because its queue was full.
+pub fn dropped_events(b: Browser, page: Page) -> u64 {
+    match b.queues.get_view(page.session_id) {
+        .Some(q) => q.dropped,
+        .None => 0u64,
+    }
+}
+
+priv fn enqueue_event(mut b: Browser, session: str, method: str, move params: std.json.Value) {
+    let q: EventQueue = match b.queues.remove(session) {
+        .Some(old) => old,
+        .None => EventQueue { events: Vec.new<Event>(), dropped: 0u64 },
+    }
+    if q.events.len() >= MAX_EVENTS {
+        let _ = q.events.remove(0u64) ?? Event { method: "", params: std.json.Value.Null }
+        q.dropped += 1u64
+    }
+    q.events.push(Event { method: method.clone(), params: move params })
+    b.queues.insert(session.clone(), move q)
+}
+
+priv fn dequeue_event(mut b: Browser, session: str) -> Option<Event> {
+    let q: EventQueue = match b.queues.remove(session) {
+        .Some(old) => old,
+        .None => return .None,
+    }
+    let ev: Option<Event> = if q.events.len() > 0u64 {
+        .Some(q.events.remove(0u64) ?? Event { method: "", params: std.json.Value.Null })
+    } else {
+        .None
+    }
+    b.queues.insert(session.clone(), move q)
+    ev
+}
+
+priv fn drop_events(mut b: Browser, session: str, method: str) {
+    let q: EventQueue = match b.queues.remove(session) {
+        .Some(old) => old,
+        .None => return,
+    }
+    let kept: Vec<Event> = Vec.new<Event>()
+    for ev in q.events {
+        if ev.method != method {
+            kept.push(ev.clone())
+        }
+    }
+    let next = EventQueue { events: move kept, dropped: q.dropped }
+    b.queues.insert(session.clone(), move next)
+}
+
+priv fn remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline {
+        0u64
+    } else {
+        (deadline - now) / 1_000_000u64
+    }
+}
+
+/// Reads the next WebSocket text message that parses as JSON.
+priv fn read_message(mut b: Browser, deadline: u64, method: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    loop {
+        let next: Option<http.WsEvent> = try {
+            b.conn.next_event(deadline)?
+        } catch {
+            e => fail map_ws(move e, method),
+        }
+        let .Some(ev) = next else {
+            fail Error.Closed
+        }
+        let raw: str = match move ev {
+            http.WsEvent.Message(http.WsMessage.Text(s)) => move s,
+            http.WsEvent.Message(http.WsMessage.Binary(_)) => continue,
+            http.WsEvent.Closed(_) => fail Error.Closed,
+            http.WsEvent.Ping(_) | http.WsEvent.Pong(_) | http.WsEvent.Opened(_) => continue,
+        }
+        let msg: std.json.Value = try {
+            std.json.Value.parse(raw)?
+        } catch {
+            std.json.Bad { .. } => fail Error.Protocol { code: 0, message: "invalid JSON from browser" },
+        }
+        return msg
+    }
+}
+
+/// Queues an incoming event message under its session (or `""` for browser-level events).
+priv fn route_event(mut b: Browser, msg: std.json.Value) {
+    let m: str = match msg.get_view("method") {
+        .Some(mv) => mv.as_str() ?? "",
+        .None => "",
+    }
+    let sid: str = match msg.get_view("sessionId") {
+        .Some(sv) => sv.as_str() ?? "",
+        .None => "",
+    }
+    let p: std.json.Value = match msg.get_view("params") {
+        .Some(pv) => pv.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    enqueue_event(mut b, sid, m, p)
+}
+
+/// Sends one CDP command on `session_id` and reads messages until its response arrives,
+/// queueing every event that arrives in the meantime under its session.
+priv fn call_session(
+    mut b: Browser,
+    method: str,
+    params: std.json.Value,
+    session_id: str,
+    timeout_ms: u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    b.next_id += 1
+    let id: u64 = b.next_id
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", std.json.Value.from_u64(id))
+    ob.push("method", std.json.Value.Str { value: method.clone() })
+    if !params.is_null() {
+        ob.push("params", params)
+    }
+    if session_id.len() > 0 {
+        ob.push("sessionId", std.json.Value.Str { value: session_id.clone() })
+    }
+    let text: str = ob.finish().encode()
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    try {
+        b.conn.send_text(text, deadline)?
+    } catch {
+        e => fail map_ws(move e, method),
+    }
+    loop {
+        let msg: std.json.Value = read_message(mut b, deadline, method)?
+        if msg.get_view("method") is .Some(_) {
+            route_event(mut b, msg)
+            continue
+        }
+        if msg.get_view("id") is .Some(idv) {
+            if idv.as_u64() == .Some(id) {
+                if msg.get_view("error") is .Some(errv) {
+                    let code: i64 = match errv.get_view("code") { .Some(c) => c.as_i64() ?? -1, .None => -1 }
+                    let message: str = match errv.get_view("message") { .Some(m) => m.as_str() ?? "", .None => "" }
+                    fail Error.Protocol { code, message }
+                }
+                let .Some(res) = msg.get_view("result") else {
+                    fail Error.Protocol { code: 0, message: "response has no result for $method" }
+                }
+                return res.to_owned()
+            }
+        }
+    }
+}
+
+priv fn send(mut b: Browser, method: str, params: std.json.Value, session_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let _ = call_session(mut b, method, params, session_id, DEFAULT_TIMEOUT_MS)?
+}
+
+priv fn send_timeout(mut b: Browser, method: str, params: std.json.Value, session_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let _ = call_session(mut b, method, params, session_id, timeout_ms)?
+}
+
+/// Sends any CDP command to `page`'s session and returns its `result` object, so everything in
+/// the protocol is reachable. A CDP error fails `Error.Protocol`.
+pub fn call(mut b: Browser, page: Page, method: str, params: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    call_session(mut b, method, params, page.session_id, DEFAULT_TIMEOUT_MS)?
+}
+
+/// Product name and version of the browser, e.g. `HeadlessChrome/126.0.6478.126`.
+pub fn version(mut b: Browser) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let res: std.json.Value = call_session(mut b, "Browser.getVersion", std.json.Value.Null, "", DEFAULT_TIMEOUT_MS)?
+    match res.get_view("product") {
+        .Some(p) => p.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Opens a new `about:blank` page target, attaches to it with flattened sessions, and enables
+/// the Page domain (and Runtime unless `Options.enable_runtime` is false).
+pub fn new_page(mut b: Browser) -> Page
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let create: std.json.ObjectBuilder = std.json.object()
+    create.push("url", std.json.Value.Str { value: "about:blank" })
+    let created: std.json.Value = call_session(mut b, "Target.createTarget", create.finish(), "", DEFAULT_TIMEOUT_MS)?
+    let .Some(target_v) = created.get_view("targetId") else {
+        fail Error.Protocol { code: 0, message: "Target.createTarget returned no targetId" }
+    }
+    let target_id: str = target_v.as_str() ?? ""
+    let attach: std.json.ObjectBuilder = std.json.object()
+    attach.push("targetId", std.json.Value.Str { value: target_id.clone() })
+    attach.push("flatten", std.json.Value.Bool { value: true })
+    let attached: std.json.Value = call_session(mut b, "Target.attachToTarget", attach.finish(), "", DEFAULT_TIMEOUT_MS)?
+    let .Some(sess_v) = attached.get_view("sessionId") else {
+        fail Error.Protocol { code: 0, message: "Target.attachToTarget returned no sessionId" }
+    }
+    let session_id: str = sess_v.as_str() ?? ""
+    send(mut b, "Page.enable", std.json.Value.Null, session_id)?
+    if b.enable_runtime {
+        send(mut b, "Runtime.enable", std.json.Value.Null, session_id)?
+    }
+    Page { session_id }
+}
+
+/// Returns the next queued (or arriving) event of `page`'s session, waiting up to `timeout_ms`.
+/// Events that arrive while other commands wait are queued per session; a full queue (256
+/// events) drops its oldest entry and increments `dropped_events`.
+pub fn next_event(mut b: Browser, page: Page, timeout_ms: u64) -> Event
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    next_event_until(mut b, page, deadline)?
+}
+
+priv fn next_event_until(mut b: Browser, page: Page, deadline: u64) -> Event
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let sid: str = page.session_id.clone()
+    loop {
+        if dequeue_event(mut b, sid) is .Some(ev) {
+            return ev
+        }
+        let msg: std.json.Value = read_message(mut b, deadline, "next_event")?
+        if msg.get_view("method") is .Some(_) {
+            route_event(mut b, msg)
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for the next event of `page`'s session with `method`; other events
+/// of that session are discarded.
+pub fn wait_event(mut b: Browser, page: Page, method: str, timeout_ms: u64) -> Event
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let ev: Event = next_event_until(mut b, page, deadline)?
+        if ev.method == method {
+            return ev
+        }
+    }
+}
+
+/// Navigates `page` to `url` and waits for `Page.loadEventFired` on that page's session.
+pub fn navigate(mut b: Browser, page: Page, url: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    drop_events(mut b, page.session_id, "Page.loadEventFired")
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("url", std.json.Value.Str { value: url.clone() })
+    let res: std.json.Value = call_session(mut b, "Page.navigate", params.finish(), page.session_id, remaining_ms(deadline))?
+    if res.get_view("errorText") is .Some(ev) {
+        fail Error.Protocol { code: 0, message: ev.as_str() ?? "navigation failed" }
+    }
+    loop {
+        if (take_event_matching(mut b, page, "Page.loadEventFired", deadline)?) is .Some(_) {
+            return
+        }
+    }
+}
+
+/// Waits for an event with `method` on `page`, removing it from the queue while leaving the
+/// other queued events in place.
+priv fn take_event_matching(mut b: Browser, page: Page, method: str, deadline: u64) -> Option<Event>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let sid: str = page.session_id.clone()
+    loop {
+        let q: EventQueue = match b.queues.remove(sid) {
+            .Some(old) => old,
+            .None => EventQueue { events: Vec.new<Event>(), dropped: 0u64 },
+        }
+        let found: Option<Event> = .None
+        let kept: Vec<Event> = Vec.new<Event>()
+        let seen: bool = false
+        for ev in q.events {
+            if !seen && found is .None && ev.method == method {
+                found = .Some(ev.clone())
+                seen = true
+            } else {
+                kept.push(ev.clone())
+            }
+        }
+        let next = EventQueue { events: move kept, dropped: q.dropped }
+        b.queues.insert(sid.clone(), move next)
+        if found is .Some(_) {
+            return found
+        }
+        let msg: std.json.Value = read_message(mut b, deadline, method)?
+        if msg.get_view("method") is .Some(_) {
+            route_event(mut b, msg)
+        }
+    }
+}
+
+/// Evaluates `expression` in `page`, awaits promises, and returns the by-value result.
+/// An exception thrown by the expression fails with `Error.Protocol`.
+pub fn evaluate(mut b: Browser, page: Page, expression: str) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("expression", std.json.Value.Str { value: expression.clone() })
+    params.push("returnByValue", std.json.Value.Bool { value: true })
+    params.push("awaitPromise", std.json.Value.Bool { value: true })
+    let res: std.json.Value = call_session(mut b, "Runtime.evaluate", params.finish(), page.session_id, DEFAULT_TIMEOUT_MS)?
+    if res.get_view("exceptionDetails") is .Some(exc) {
+        let message: str = match exc.get_view("exception") {
+            .Some(e) => match e.get_view("description") {
+                .Some(d) => d.as_str() ?? "evaluation failed",
+                .None => "evaluation failed",
+            },
+            .None => match exc.get_view("text") {
+                .Some(t) => t.as_str() ?? "evaluation failed",
+                .None => "evaluation failed",
+            },
+        }
+        fail Error.Protocol { code: 0, message }
+    }
+    let .Some(r) = res.get_view("result") else {
+        return std.json.Value.Null
+    }
+    match r.get_view("value") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// `document.title` of `page`.
+pub fn title(mut b: Browser, page: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let v: std.json.Value = evaluate(mut b, page, "document.title")?
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+/// Current `location.href` of `page`.
+pub fn url(mut b: Browser, page: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let v: std.json.Value = evaluate(mut b, page, "location.href")?
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+/// Serialized `document.documentElement.outerHTML` of `page`.
+pub fn content(mut b: Browser, page: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let v: std.json.Value = evaluate(mut b, page, "document.documentElement.outerHTML")?
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+/// Captures a PNG screenshot of the page's viewport.
+pub fn screenshot(mut b: Browser, page: Page) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("format", std.json.Value.Str { value: "png" })
+    let res: std.json.Value = call_session(mut b, "Page.captureScreenshot", params.finish(), page.session_id, DEFAULT_TIMEOUT_MS)?
+    let .Some(data_v) = res.get_view("data") else {
+        fail Error.Protocol { code: 0, message: "Page.captureScreenshot returned no data" }
+    }
+    let data: str = data_v.as_str() ?? ""
+    try {
+        std.enc.base64_decode_vec(data, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail Error.Protocol { code: 0, message: "screenshot data is not base64" },
+    }
+}
+
+/// Overrides the page's viewport size (`Emulation.setDeviceMetricsOverride`, scale 1).
+pub fn set_viewport(mut b: Browser, page: Page, width: u64, height: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("width", std.json.Value.from_u64(width))
+    params.push("height", std.json.Value.from_u64(height))
+    params.push("deviceScaleFactor", std.json.Value.from_u64(1u64))
+    params.push("mobile", std.json.Value.Bool { value: false })
+    send_timeout(mut b, "Emulation.setDeviceMetricsOverride", params.finish(), page.session_id, DEFAULT_TIMEOUT_MS)?
+}
+
+// ── Network ────────────────────────────────────────────────────────────────────────────────
+
+/// Enables the `Network` domain on `page` so request/response events are delivered.
+pub fn enable_network(mut b: Browser, page: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    send(mut b, "Network.enable", std.json.Value.Null, page.session_id)?
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn header_pairs(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = keys.len()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let val: str = match values.get(i).as_str() {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+                out.push((k, val))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Waits for the first `Network.responseReceived` whose URL satisfies `matches`, and returns its
+/// URL, status, response headers, and the request headers from `Network.requestWillBeSent`
+/// (replaced by `Network.requestWillBeSentExtraInfo` when that arrives within 0.4 s).
+/// Requires `enable_network` first.
+pub fn wait_response(mut b: Browser, page: Page, matches: str -> bool, timeout_ms: u64) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let request_id: str = ""
+    let req_url: str = ""
+    let req_headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    let resp_headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    let status: u64 = 0u64
+    let got_extra: bool = false
+    let got_response: bool = false
+    while !got_response {
+        let ev: Event = next_event_until(mut b, page, deadline)?
+        if ev.method == "Network.requestWillBeSent" && request_id.len() == 0u64 {
+            let u: str = match ev.params.get_view("request") {
+                .Some(req) => json_str(req.to_owned(), "url"),
+                .None => "",
+            }
+            if matches(u) {
+                request_id = json_str(ev.params, "requestId")
+                req_url = u
+                req_headers = match ev.params.get_view("request") {
+                    .Some(req) => match req.get_view("headers") {
+                        .Some(h) => header_pairs(h.to_owned()),
+                        .None => Vec.new<(str, str)>(),
+                    },
+                    .None => Vec.new<(str, str)>(),
+                }
+            }
+        } else if ev.method == "Network.requestWillBeSentExtraInfo" && request_id.len() > 0u64 {
+            if json_str(ev.params, "requestId") == request_id {
+                match ev.params.get_view("headers") {
+                    .Some(h) => req_headers = header_pairs(h.to_owned()),
+                    .None => (),
+                }
+                got_extra = true
+            }
+        } else if ev.method == "Network.responseReceived" && request_id.len() > 0u64 {
+            if json_str(ev.params, "requestId") == request_id {
+                match ev.params.get_view("response") {
+                    .Some(resp) => {
+                        status = match resp.get_view("status") {
+                            .Some(s) => s.as_u64() ?? 0u64,
+                            .None => 0u64,
+                        }
+                        match resp.get_view("headers") {
+                            .Some(h) => resp_headers = header_pairs(h.to_owned()),
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                got_response = true
+            }
+        }
+    }
+    // The extra-info event may arrive after responseReceived: wait up to 0.4 s for it.
+    if !got_extra {
+        let extra_end: u64 = std.num.min(deadline, std.sys.Clock.now() + EXTRA_INFO_WAIT_NS)
+        let settled: bool = false
+        while !settled && !got_extra {
+            if std.sys.Clock.now() >= extra_end {
+                break
+            }
+            let next: Result<Event, Error> = try next_event_until(mut b, page, extra_end)
+            match next {
+                .Ok(ev) => {
+                    if ev.method == "Network.requestWillBeSentExtraInfo" && json_str(ev.params, "requestId") == request_id {
+                        match ev.params.get_view("headers") {
+                            .Some(h) => req_headers = header_pairs(h.to_owned()),
+                            .None => (),
+                        }
+                        got_extra = true
+                    }
+                },
+                .Err(Error.Timeout { .. }) => break,
+                .Err(e) => fail e,
+            }
+            settled = true
+        }
+    }
+    Response {
+        url: req_url,
+        status,
+        request_headers: req_headers,
+        headers: resp_headers,
+        request_id,
+    }
+}
+
+priv fn body_not_ready(message: str) -> bool {
+    let lower: str = std.text.lower(message)
+    lower.contains("no data found") || lower.contains("not found") || lower.contains("no resource") || lower.contains("not available")
+}
+
+/// Reads the body of the response with `request_id` (`Network.getResponseBody`), retrying while
+/// the browser reports the body as not found until `Network.loadingFinished` for that request.
+pub fn response_body(mut b: Browser, page: Page, request_id: str) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), DEFAULT_TIMEOUT_MS)
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            fail Error.Timeout { method: "Network.getResponseBody" }
+        }
+        let rem: u64 = remaining_ms(deadline)
+        let params: std.json.ObjectBuilder = std.json.object()
+        params.push("requestId", std.json.Value.Str { value: request_id.clone() })
+        let res: Result<std.json.Value, Error> = try call_session(mut b, "Network.getResponseBody", params.finish(), page.session_id, rem)
+        match res {
+            .Ok(v) => {
+                let body: str = json_str(v, "body")
+                let encoded: bool = match v.get_view("base64Encoded") {
+                    .Some(e) => e.as_bool() ?? false,
+                    .None => false,
+                }
+                if encoded {
+                    return try {
+                        std.enc.base64_decode_vec(body, std.enc.Base64.Standard)?
+                    } catch {
+                        std.Malformed { .. } => fail Error.Protocol { code: 0, message: "response body is not base64" },
+                    }
+                }
+                return std.bytes.of_str(body)
+            },
+            .Err(Error.Protocol { message, .. }) => {
+                if !body_not_ready(message) {
+                    fail Error.Protocol { code: 0, message }
+                }
+                // Wait briefly for loadingFinished (or the next retry tick).
+                let step_end: u64 = std.num.min(deadline, std.sys.Clock.now() + 100_000_000u64)
+                while std.sys.Clock.now() < step_end {
+                    let next: Result<Event, Error> = try next_event_until(mut b, page, step_end)
+                    match next {
+                        .Ok(ev) => {
+                            let id: str = json_str(ev.params, "requestId")
+                            if ev.method == "Network.loadingFinished" && id == request_id {
+                                break
+                            }
+                            if ev.method == "Network.loadingFailed" && id == request_id {
+                                fail Error.Protocol { code: 0, message: "loading failed for $request_id" }
+                            }
+                        },
+                        .Err(Error.Timeout { .. }) => break,
+                        .Err(e) => fail e,
+                    }
+                }
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+// ── Input ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn quote_js(s: str) -> str {
+    let out: str = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$out\""
+}
+
+/// Clicks the element matching `selector` with real mouse events at its center (scrolling it
+/// into view first). Fails `Error.Protocol` when nothing matches.
+pub fn click(mut b: Browser, page: Page, selector: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let quoted: str = quote_js(selector)
+    let js: str = "(() => { const el = document.querySelector($quoted); if (!el) throw new Error('no element matches selector'); el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()"
+    let pos: std.json.Value = evaluate(mut b, page, js)?
+    let x: f64 = match pos.get_view("x") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let y: f64 = match pos.get_view("y") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    let moved: std.json.ObjectBuilder = std.json.object()
+    moved.push("type", std.json.Value.Str { value: "mouseMoved" })
+    moved.push("x", std.json.Value.from_f64(x))
+    moved.push("y", std.json.Value.from_f64(y))
+    send(mut b, "Input.dispatchMouseEvent", moved.finish(), page.session_id)?
+    let down: std.json.ObjectBuilder = std.json.object()
+    down.push("type", std.json.Value.Str { value: "mousePressed" })
+    down.push("x", std.json.Value.from_f64(x))
+    down.push("y", std.json.Value.from_f64(y))
+    down.push("button", std.json.Value.Str { value: "left" })
+    down.push("buttons", std.json.Value.from_u64(1u64))
+    down.push("clickCount", std.json.Value.from_u64(1u64))
+    send(mut b, "Input.dispatchMouseEvent", down.finish(), page.session_id)?
+    let up: std.json.ObjectBuilder = std.json.object()
+    up.push("type", std.json.Value.Str { value: "mouseReleased" })
+    up.push("x", std.json.Value.from_f64(x))
+    up.push("y", std.json.Value.from_f64(y))
+    up.push("button", std.json.Value.Str { value: "left" })
+    up.push("buttons", std.json.Value.from_u64(0u64))
+    up.push("clickCount", std.json.Value.from_u64(1u64))
+    send(mut b, "Input.dispatchMouseEvent", up.finish(), page.session_id)?
+}
+
+/// Types `text` into the focused element (`Input.insertText`).
+pub fn type_text(mut b: Browser, page: Page, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let params: std.json.ObjectBuilder = std.json.object()
+    params.push("text", std.json.Value.Str { value: text.clone() })
+    send(mut b, "Input.insertText", params.finish(), page.session_id)?
+}
+
+/// Sends a key press: `Enter`, `Tab`, `Escape` (or `Esc`) and `ArrowUp`/`ArrowDown`/
+/// `ArrowLeft`/`ArrowRight`. Anything else fails `Error.Protocol`.
+pub fn press_key(mut b: Browser, page: Page, key: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let code: str = key.clone()
+    let vk: i64 = 0i64
+    let text: str = ""
+    if key == "Enter" {
+        vk = 13i64
+        text = "\r"
+    } else if key == "Tab" {
+        vk = 9i64
+    } else if key == "Escape" || key == "Esc" {
+        code = "Escape"
+        vk = 27i64
+    } else if key == "ArrowUp" {
+        vk = 38i64
+    } else if key == "ArrowDown" {
+        vk = 40i64
+    } else if key == "ArrowLeft" {
+        vk = 37i64
+    } else if key == "ArrowRight" {
+        vk = 39i64
+    } else {
+        fail Error.Protocol { code: 0, message: "unsupported key: $key" }
+    }
+    let down: std.json.ObjectBuilder = std.json.object()
+    if text.len() > 0u64 {
+        down.push("type", std.json.Value.Str { value: "keyDown" })
+        down.push("text", std.json.Value.Str { value: text.clone() })
+    } else {
+        down.push("type", std.json.Value.Str { value: "rawKeyDown" })
+    }
+    down.push("key", std.json.Value.Str { value: code.clone() })
+    down.push("code", std.json.Value.Str { value: code.clone() })
+    down.push("windowsVirtualKeyCode", std.json.Value.from_i64(vk))
+    down.push("nativeVirtualKeyCode", std.json.Value.from_i64(vk))
+    send(mut b, "Input.dispatchKeyEvent", down.finish(), page.session_id)?
+    let up: std.json.ObjectBuilder = std.json.object()
+    up.push("type", std.json.Value.Str { value: "keyUp" })
+    up.push("key", std.json.Value.Str { value: code.clone() })
+    up.push("code", std.json.Value.Str { value: code.clone() })
+    up.push("windowsVirtualKeyCode", std.json.Value.from_i64(vk))
+    up.push("nativeVirtualKeyCode", std.json.Value.from_i64(vk))
+    send(mut b, "Input.dispatchKeyEvent", up.finish(), page.session_id)?
+}
