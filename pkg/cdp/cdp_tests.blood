@@ -59,7 +59,7 @@ document.getElementById('fetch').onclick = async () => {
 }
 
 /// Small local site served over HTTP for the browser tests. `/hang.png` blocks the server loop
-/// for 20 s so a page that includes it never fires `load`.
+/// for 6 s so a page that includes it never fires `load`.
 priv layer SiteApp: http.App needs { std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", SITE_INDEX)?
@@ -83,7 +83,7 @@ priv layer SiteApp: http.App needs { std.sys.Clock } {
                 http.Response.text(200u16, "<title>Hang</title><img src=\"http://$host/hang.png\">").with_content_type("text/html; charset=utf-8")
             },
             SITE_HANGER => {
-                std.sys.Clock.sleep(std.time.millis(20_000))
+                std.sys.Clock.sleep(std.time.millis(6_000))
                 http.Response.status(204u16)
             },
             _ => http.Response.status(404u16),
