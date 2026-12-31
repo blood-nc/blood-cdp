@@ -434,6 +434,9 @@ pub fn launch(options: Options) -> Browser
     if options.no_sandbox {
         std.sys.arg(mut cmd, "--no-sandbox")
     }
+    // Google Chrome holds a new profile behind a first-run dialog, before the DevTools port opens.
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
     std.sys.arg(mut cmd, "--disable-gpu")
     std.sys.arg(mut cmd, "--remote-debugging-port=0")
     std.sys.arg(mut cmd, "--user-data-dir=$dir")
